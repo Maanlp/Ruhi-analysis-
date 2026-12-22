@@ -1,0 +1,6 @@
+{
+  "name": "Ruhi Noir",
+  "description": "AI video analysis, technical inspection, frame-by-frame review, character consistency, non-destructive editing, and reel optimization studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

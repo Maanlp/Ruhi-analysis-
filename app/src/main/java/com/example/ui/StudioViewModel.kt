@@ -1,0 +1,712 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.Intent
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Log
+import androidx.core.content.FileProvider
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.ai.GeminiAnalysisService
+import com.example.data.local.ProjectEntity
+import com.example.data.local.ReferenceImageEntity
+import com.example.data.local.SettingsRepository
+import com.example.data.local.StudioDatabase
+import com.example.data.local.StudioRepository
+import com.example.data.local.StudioSettings
+import com.example.domain.AnalysisMode
+import com.example.domain.AnalysisReport
+import com.example.domain.AnalysisStage
+import com.example.domain.AudioAnalysisResult
+import com.example.domain.EditPlan
+import com.example.domain.ExportResult
+import com.example.domain.ExtractedFrame
+import com.example.domain.InstagramInsightInput
+import com.example.domain.ProcessingPreset
+import com.example.domain.ReferenceCategory
+import com.example.domain.ReportLanguage
+import com.example.domain.SamplingOption
+import com.example.domain.StudioDestination
+import com.example.domain.VideoTechnicalMetadata
+import com.example.domain.WeightedScoringEngine
+import com.example.media.VideoEditingEngine
+import com.example.media.VideoInspectionEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+
+private const val TAG = "StudioViewModel"
+
+data class PipelineProgress(
+    val isRunning: Boolean = false,
+    val currentStage: AnalysisStage = AnalysisStage.VALIDATING,
+    val completedStages: Set<AnalysisStage> = emptySet(),
+    val statusDetail: String = "",
+    val framesProcessed: Int = 0,
+    val framesTotal: Int = 0
+)
+
+data class StudioUiState(
+    val currentDestination: StudioDestination = StudioDestination.DASHBOARD,
+    val selectedVideoUri: String? = null,
+    val selectedVideoName: String = "",
+    val selectedVideoSize: Long = 0L,
+    val analysisMode: AnalysisMode = AnalysisMode.DEEP_PRO,
+    val samplingOption: SamplingOption = SamplingOption.FPS_2,
+    val processingPreset: ProcessingPreset = ProcessingPreset.BALANCED,
+    val reportLanguage: ReportLanguage = ReportLanguage.ROMAN_HINGLISH,
+    val ruhiNoirMode: Boolean = true,
+    val affiliateMode: Boolean = false,
+    val validationError: String? = null,
+    val errorMessage: String? = null,
+    val infoMessage: String? = null,
+    val pipeline: PipelineProgress = PipelineProgress(),
+    val currentMetadata: VideoTechnicalMetadata? = null,
+    val extractedFrames: List<ExtractedFrame> = emptyList(),
+    val audioAnalysis: AudioAnalysisResult? = null,
+    val customAudioAnalysis: AudioAnalysisResult? = null,
+    val customAudioName: String? = null,
+    val activeReport: AnalysisReport? = null,
+    val selectedFrameIndex: Int = 0,
+    val compareFrameIndex: Int? = null,
+    val seekRequestMs: Long? = null,
+    val editPlan: EditPlan = EditPlan(),
+    val isExporting: Boolean = false,
+    val exportProgressText: String = "",
+    val latestExport: ExportResult? = null,
+    val promptStudioOutput: String = "",
+    val isGeneratingPrompt: Boolean = false,
+    val verifiedInsights: InstagramInsightInput = InstagramInsightInput()
+)
+
+class StudioViewModel(application: Application) : AndroidViewModel(application) {
+    private val appContext = application.applicationContext
+    private val db = StudioDatabase.getInstance(appContext)
+    private val repository = StudioRepository(db.studioDao())
+    private val settingsRepo = SettingsRepository(appContext)
+    private val inspector = VideoInspectionEngine(appContext)
+    private val editor = VideoEditingEngine(appContext)
+    private val gemini = GeminiAnalysisService()
+
+    val settings: StateFlow<StudioSettings> = settingsRepo.settings.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = StudioSettings()
+    )
+
+    val projects: StateFlow<List<ProjectEntity>> = repository.projects.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    val references: StateFlow<List<ReferenceImageEntity>> = repository.references.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = emptyList()
+    )
+
+    private val _uiState = MutableStateFlow(StudioUiState())
+    val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
+
+    private var activeAnalysisJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            settingsRepo.settings.collect { s ->
+                _uiState.update { st ->
+                    if (!st.pipeline.isRunning && st.activeReport == null) {
+                        st.copy(
+                            analysisMode = s.defaultMode,
+                            reportLanguage = s.defaultLanguage,
+                            processingPreset = s.processingPreset,
+                            ruhiNoirMode = s.ruhiNoirMode,
+                            affiliateMode = s.affiliateMode
+                        )
+                    } else st
+                }
+            }
+        }
+    }
+
+    fun navigate(destination: StudioDestination) {
+        _uiState.update { it.copy(currentDestination = destination, errorMessage = null) }
+    }
+
+    fun clearBannerMessages() {
+        _uiState.update { it.copy(errorMessage = null, infoMessage = null, validationError = null) }
+    }
+
+    fun setAnalysisMode(mode: AnalysisMode) {
+        _uiState.update { st ->
+            val defaultSampling = when (mode) {
+                AnalysisMode.QUICK -> SamplingOption.FPS_1
+                AnalysisMode.DEEP_PRO -> SamplingOption.FPS_2
+                AnalysisMode.FORENSIC -> SamplingOption.FPS_5
+                AnalysisMode.INSTAGRAM_READY -> SamplingOption.FPS_2
+            }
+            st.copy(analysisMode = mode, samplingOption = defaultSampling)
+        }
+    }
+
+    fun setSamplingOption(opt: SamplingOption) = _uiState.update { it.copy(samplingOption = opt) }
+    fun setProcessingPreset(preset: ProcessingPreset) = _uiState.update { it.copy(processingPreset = preset) }
+    fun setReportLanguage(lang: ReportLanguage) = _uiState.update { it.copy(reportLanguage = lang) }
+    fun setRuhiNoirMode(enabled: Boolean) = _uiState.update { it.copy(ruhiNoirMode = enabled) }
+    fun setAffiliateMode(enabled: Boolean) = _uiState.update { it.copy(affiliateMode = enabled) }
+
+    fun onVideoSelected(uri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(validationError = null, errorMessage = null, infoMessage = "Validating selected video...") }
+            val result = withContext(Dispatchers.IO) { inspector.validateVideoUri(uri) }
+            result.onSuccess { (name, size) ->
+                val meta = runCatching { inspector.extractMetadata(uri, name, size) }.getOrNull()
+                _uiState.update {
+                    it.copy(
+                        selectedVideoUri = uri.toString(),
+                        selectedVideoName = name,
+                        selectedVideoSize = size,
+                        currentMetadata = meta,
+                        extractedFrames = emptyList(),
+                        audioAnalysis = null,
+                        activeReport = null,
+                        latestExport = null,
+                        editPlan = EditPlan(trimStartMs = 0L, trimEndMs = meta?.durationMs ?: 0L),
+                        infoMessage = if (meta != null) "Loaded $name (${meta.effectiveWidth}×${meta.effectiveHeight}, ${meta.orientationLabel})" else "Video validated: $name"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        validationError = err.localizedMessage ?: "Unsupported or unreadable video file.",
+                        infoMessage = null
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearSelectedVideo() {
+        cancelAnalysis()
+        _uiState.update {
+            it.copy(
+                selectedVideoUri = null,
+                selectedVideoName = "",
+                selectedVideoSize = 0L,
+                currentMetadata = null,
+                extractedFrames = emptyList(),
+                audioAnalysis = null,
+                activeReport = null,
+                latestExport = null,
+                editPlan = EditPlan()
+            )
+        }
+    }
+
+    fun startAnalysis() {
+        val st = _uiState.value
+        val uriStr = st.selectedVideoUri ?: run {
+            _uiState.update { it.copy(errorMessage = "Select a video first before starting analysis.") }
+            return
+        }
+        val uri = Uri.parse(uriStr)
+        val projectId = UUID.randomUUID().toString()
+        val currentSettings = settings.value
+
+        activeAnalysisJob?.cancel()
+        activeAnalysisJob = viewModelScope.launch {
+            val completed = mutableSetOf<AnalysisStage>()
+            fun setStage(stage: AnalysisStage, detail: String = "") {
+                _uiState.update {
+                    it.copy(
+                        errorMessage = null,
+                        pipeline = PipelineProgress(
+                            isRunning = true,
+                            currentStage = stage,
+                            completedStages = completed.toSet(),
+                            statusDetail = detail,
+                            framesProcessed = it.pipeline.framesProcessed,
+                            framesTotal = it.pipeline.framesTotal
+                        )
+                    )
+                }
+            }
+
+            try {
+                // Stage 1: Validate
+                setStage(AnalysisStage.VALIDATING, "Verifying container & decoding compatibility...")
+                val (name, size) = withContext(Dispatchers.IO) {
+                    inspector.validateVideoUri(uri).getOrThrow()
+                }
+                completed.add(AnalysisStage.VALIDATING)
+
+                // Stage 2: Metadata
+                setStage(AnalysisStage.METADATA, "Inspecting video/audio tracks, FPS, codecs & HDR...")
+                val initialMeta = inspector.extractMetadata(uri, name, size)
+                completed.add(AnalysisStage.METADATA)
+                _uiState.update { it.copy(currentMetadata = initialMeta) }
+
+                // Stage 3 & 4: Frame extraction + CV anomalies
+                setStage(AnalysisStage.EXTRACTING_FRAMES, "Decoding frames at ${st.samplingOption.label}...")
+                val maxExtract = when (st.processingPreset) {
+                    ProcessingPreset.ECONOMY -> 12
+                    ProcessingPreset.BALANCED -> 24
+                    ProcessingPreset.EXPERT -> 36
+                }
+                val extraction = inspector.extractFramesAndInspectCV(
+                    uri = uri,
+                    metadata = initialMeta,
+                    projectId = projectId,
+                    samplingOption = st.samplingOption,
+                    maxExtractedFrames = maxExtract,
+                    onProgress = { done, total ->
+                        _uiState.update { cur ->
+                            cur.copy(
+                                pipeline = cur.pipeline.copy(
+                                    framesProcessed = done,
+                                    framesTotal = total,
+                                    statusDetail = "Extracted $done / $total source frames"
+                                )
+                            )
+                        }
+                    }
+                )
+                completed.add(AnalysisStage.EXTRACTING_FRAMES)
+                setStage(AnalysisStage.DETECTING_SCENES, "Scanned ${extraction.frames.size} frames for cuts, black & frozen segments")
+                completed.add(AnalysisStage.DETECTING_SCENES)
+
+                val metaWithCv = extraction.updatedMetadata
+                _uiState.update {
+                    it.copy(
+                        currentMetadata = metaWithCv,
+                        extractedFrames = extraction.frames,
+                        selectedFrameIndex = 0
+                    )
+                }
+
+                // Stage 8 early: Real PCM Audio Analysis
+                setStage(AnalysisStage.AUDIO, "Decoding PCM audio for loudness, clipping & silence...")
+                val audioResult = inspector.analyzeAudio(uri, metaWithCv.durationMs, metaWithCv.hasAudio)
+                completed.add(AnalysisStage.AUDIO)
+                _uiState.update { it.copy(audioAnalysis = audioResult) }
+
+                // Select balanced/anomaly-weighted subset of frames for Gemini multimodal submission
+                val geminiCap = minOf(st.analysisMode.maxGeminiFrames, st.processingPreset.maxFrameCap, extraction.frames.size)
+                val selectedForGemini = selectFramesForGemini(extraction.frames, geminiCap)
+                val geminiBitmaps = withContext(Dispatchers.IO) {
+                    selectedForGemini.mapNotNull { frame ->
+                        inspector.loadBitmapForGemini(frame.filePath, maxSide = 512)?.let { frame to it }
+                    }
+                }
+                val submittedIds = geminiBitmaps.map { it.first.index }.toSet()
+                val updatedFrames = extraction.frames.map { it.copy(submittedToGemini = it.index in submittedIds) }
+                _uiState.update { it.copy(extractedFrames = updatedFrames) }
+
+                // Load authorized reference images
+                setStage(AnalysisStage.REFERENCES, "Preparing authorized character references...")
+                val refs = withContext(Dispatchers.IO) {
+                    repository.getReferencesForMode(st.ruhiNoirMode).filter { it.authorized }.take(4)
+                }
+                val refBitmaps = withContext(Dispatchers.IO) {
+                    refs.mapNotNull { ref ->
+                        val bmp = BitmapFactory.decodeFile(ref.localPath) ?: return@mapNotNull null
+                        val scaled = if (maxOf(bmp.width, bmp.height) > 512) {
+                            val r = 512f / maxOf(bmp.width, bmp.height)
+                            val sc = android.graphics.Bitmap.createScaledBitmap(bmp, (bmp.width * r).toInt().coerceAtLeast(1), (bmp.height * r).toInt().coerceAtLeast(1), true)
+                            bmp.recycle()
+                            sc
+                        } else bmp
+                        ref.label to scaled
+                    }
+                }
+                completed.add(AnalysisStage.REFERENCES)
+
+                // Stages 5, 6, 9, 10, 11, 12 via Firebase AI Logic Gemini multimodal
+                setStage(AnalysisStage.VISUAL_QUALITY, "Running multimodal inspection (${geminiBitmaps.size} frames)...")
+                val report = gemini.analyzeVideo(
+                    projectId = projectId,
+                    metadata = metaWithCv,
+                    frames = updatedFrames,
+                    frameBitmaps = geminiBitmaps,
+                    referenceBitmaps = refBitmaps,
+                    audioResult = audioResult,
+                    mode = st.analysisMode,
+                    preset = st.processingPreset,
+                    language = st.reportLanguage,
+                    ruhiNoirMode = st.ruhiNoirMode,
+                    affiliateMode = st.affiliateMode,
+                    customWeights = currentSettings.customWeights,
+                    minAcceptableScore = currentSettings.minAcceptableScore,
+                    onStatus = { msg ->
+                        _uiState.update { cur ->
+                            cur.copy(pipeline = cur.pipeline.copy(statusDetail = msg))
+                        }
+                    }
+                )
+                geminiBitmaps.forEach { it.second.recycle() }
+                refBitmaps.forEach { it.second.recycle() }
+
+                completed.addAll(
+                    listOf(
+                        AnalysisStage.VISUAL_QUALITY,
+                        AnalysisStage.MOTION,
+                        AnalysisStage.HOOK_PACING,
+                        AnalysisStage.SCORING,
+                        AnalysisStage.RECOMMENDATIONS,
+                        AnalysisStage.REPORT
+                    )
+                )
+
+                // Persist project locally in Room
+                val reportJson = WeightedScoringEngine.reportToJson(report)
+                val entity = ProjectEntity(
+                    id = projectId,
+                    title = metaWithCv.displayName,
+                    videoUri = uriStr,
+                    thumbnailPath = updatedFrames.firstOrNull()?.filePath,
+                    createdAtMs = report.analyzedAtMillis,
+                    updatedAtMs = report.analyzedAtMillis,
+                    durationMs = metaWithCv.durationMs,
+                    resolutionLabel = "${metaWithCv.effectiveWidth}×${metaWithCv.effectiveHeight}",
+                    fpsLabel = metaWithCv.averageFps?.let { "%.1f fps".format(it) } ?: "N/A",
+                    aspectLabel = metaWithCv.displayAspectRatio,
+                    analysisMode = st.analysisMode.title,
+                    reportLanguage = st.reportLanguage.label,
+                    originalScore = report.overallWeightedScore,
+                    revisedScore = null,
+                    photorealismScore = report.categoryScores.firstOrNull { it.key == "photorealism" }?.score,
+                    hookScore = report.categoryScores.firstOrNull { it.key == "hook" }?.score,
+                    motionScore = report.categoryScores.firstOrNull { it.key == "motion" }?.score,
+                    identityScore = report.categoryScores.firstOrNull { it.key == "character" }?.score,
+                    retentionScore = report.categoryScores.firstOrNull { it.key == "retention" }?.score,
+                    technicalScore = report.categoryScores.firstOrNull { it.key == "technical" }?.score,
+                    criticalIssueCount = report.criticalGates.count { it.triggered },
+                    verdict = report.verdict.label,
+                    reportJson = reportJson
+                )
+                repository.saveProject(entity)
+
+                _uiState.update {
+                    it.copy(
+                        activeReport = report,
+                        editPlan = buildAutoImprovePlan(report, metaWithCv),
+                        pipeline = PipelineProgress(
+                            isRunning = false,
+                            currentStage = AnalysisStage.REPORT,
+                            completedStages = completed,
+                            statusDetail = "Analysis complete (${report.modelUsed})"
+                        ),
+                        infoMessage = "Report saved to Project History • Score ${"%.2f".format(report.overallWeightedScore)} / 10"
+                    )
+                }
+            } catch (e: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        pipeline = PipelineProgress(isRunning = false, completedStages = completed, statusDetail = "Cancelled"),
+                        infoMessage = "Analysis cancelled."
+                    )
+                }
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Analysis pipeline failed", e)
+                _uiState.update {
+                    it.copy(
+                        pipeline = PipelineProgress(isRunning = false, completedStages = completed, statusDetail = "Failed"),
+                        errorMessage = e.localizedMessage ?: "Analysis failed. Check network connection and try again."
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelAnalysis() {
+        activeAnalysisJob?.cancel()
+        activeAnalysisJob = null
+    }
+
+    fun selectFrame(index: Int) {
+        val max = (_uiState.value.extractedFrames.size - 1).coerceAtLeast(0)
+        _uiState.update { it.copy(selectedFrameIndex = index.coerceIn(0, max)) }
+    }
+
+    fun setCompareFrame(index: Int?) = _uiState.update { it.copy(compareFrameIndex = index) }
+
+    fun jumpToTimestamp(ms: Long) {
+        val frames = _uiState.value.extractedFrames
+        val nearestIdx = if (frames.isNotEmpty()) {
+            frames.indices.minByOrNull { kotlin.math.abs(frames[it].timestampMs - ms) } ?: 0
+        } else 0
+        _uiState.update {
+            it.copy(
+                selectedFrameIndex = nearestIdx,
+                seekRequestMs = ms,
+                currentDestination = StudioDestination.FRAMES
+            )
+        }
+    }
+
+    fun toggleGateOverride(gateId: String) {
+        val report = _uiState.value.activeReport ?: return
+        val updatedGates = report.criticalGates.map { g ->
+            if (g.id == gateId) g.copy(userOverridden = !g.userOverridden) else g
+        }
+        val (verdict, reason) = WeightedScoringEngine.resolveVerdict(
+            report.overallWeightedScore,
+            report.minAcceptableScore,
+            updatedGates
+        )
+        _uiState.update {
+            it.copy(
+                activeReport = report.copy(
+                    criticalGates = updatedGates,
+                    verdict = verdict,
+                    verdictReason = reason
+                )
+            )
+        }
+    }
+
+    fun updateEditPlan(transform: (EditPlan) -> EditPlan) {
+        _uiState.update { it.copy(editPlan = transform(it.editPlan)) }
+    }
+
+    fun applyAutoImprovePlan() {
+        val st = _uiState.value
+        val meta = st.currentMetadata ?: return
+        val report = st.activeReport
+        val plan = if (report != null) buildAutoImprovePlan(report, meta) else EditPlan(
+            trimStartMs = 0L,
+            trimEndMs = meta.durationMs,
+            removeBlackFrames = meta.measuredBlackFrames > 0,
+            contrastFactor = 1.06f,
+            saturationFactor = 1.05f,
+            note = "Balanced natural preview preset applied."
+        )
+        _uiState.update { it.copy(editPlan = plan, infoMessage = "Auto Improve plan preview applied.") }
+    }
+
+    fun exportEditedMp4() {
+        val st = _uiState.value
+        val uriStr = st.selectedVideoUri ?: run {
+            _uiState.update { it.copy(errorMessage = "Load a video before exporting.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isExporting = true, exportProgressText = "Starting export...", errorMessage = null) }
+            val result = editor.exportTrimmedMp4(
+                sourceUri = Uri.parse(uriStr),
+                projectName = st.selectedVideoName.substringBeforeLast("."),
+                editPlan = st.editPlan,
+                onProgress = { msg -> _uiState.update { it.copy(exportProgressText = msg) } }
+            )
+            result.onSuccess { export ->
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        exportProgressText = "",
+                        latestExport = export,
+                        infoMessage = "Export verified: ${export.fileName}"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isExporting = false,
+                        exportProgressText = "",
+                        errorMessage = "Export failed: ${err.localizedMessage ?: "Unknown codec error"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun shareFile(filePath: String, mimeType: String, title: String) {
+        runCatching {
+            val file = File(filePath)
+            val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val chooser = Intent.createChooser(intent, title).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appContext.startActivity(chooser)
+        }.onFailure { e ->
+            _uiState.update { it.copy(errorMessage = "Unable to share file: ${e.localizedMessage}") }
+        }
+    }
+
+    fun exportReportJson() {
+        val report = _uiState.value.activeReport ?: return
+        viewModelScope.launch {
+            editor.exportReportJson(report).onSuccess { file ->
+                shareFile(file.absolutePath, "application/json", "Export Analysis JSON")
+            }.onFailure { e ->
+                _uiState.update { it.copy(errorMessage = e.localizedMessage) }
+            }
+        }
+    }
+
+    fun exportReportPdf() {
+        val report = _uiState.value.activeReport ?: return
+        viewModelScope.launch {
+            editor.exportReportPdf(report).onSuccess { file ->
+                shareFile(file.absolutePath, "application/pdf", "Export Analysis PDF")
+            }.onFailure { e ->
+                _uiState.update { it.copy(errorMessage = e.localizedMessage) }
+            }
+        }
+    }
+
+    fun addReferenceImage(uri: Uri, category: ReferenceCategory, isRuhiNoir: Boolean, authorized: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val refsDir = File(appContext.filesDir, "refs").apply { mkdirs() }
+                val id = UUID.randomUUID().toString()
+                val dst = File(refsDir, "${id}.jpg")
+                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(dst).use { out -> input.copyTo(out) }
+                } ?: throw IllegalStateException("Could not open reference image.")
+
+                repository.saveReference(
+                    ReferenceImageEntity(
+                        id = id,
+                        modeTag = if (isRuhiNoir) "RUHI_NOIR" else "UNIVERSAL",
+                        category = category.name,
+                        localPath = dst.absolutePath,
+                        label = category.title,
+                        authorized = authorized,
+                        createdAtMs = System.currentTimeMillis()
+                    )
+                )
+            }.onSuccess {
+                _uiState.update { it.copy(infoMessage = "Added ${category.shortLabel} reference.") }
+            }.onFailure { e ->
+                _uiState.update { it.copy(errorMessage = e.localizedMessage ?: "Failed to save reference image.") }
+            }
+        }
+    }
+
+    fun deleteReference(ref: ReferenceImageEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { File(ref.localPath).delete() }
+            repository.deleteReference(ref.id)
+        }
+    }
+
+    fun analyzeCustomAudioTrack(uri: Uri) {
+        viewModelScope.launch {
+            var name = "audio_track"
+            withContext(Dispatchers.IO) {
+                appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) name = c.getString(0) ?: name
+                }
+            }
+            val result = inspector.analyzeAudio(uri, 60_000L, true)
+            _uiState.update { it.copy(customAudioName = name, customAudioAnalysis = result, infoMessage = "Audio waveform analyzed: $name") }
+        }
+    }
+
+    fun generatePromptPackage(platformPreset: String, sceneIdea: String) {
+        val issuesContext = _uiState.value.activeReport?.issues?.joinToString("; ") {
+            "${it.category}: ${it.description}"
+        }.orEmpty().ifBlank { "No prior defects loaded; enforce photorealistic anatomy, lighting, and smooth motion." }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isGeneratingPrompt = true, errorMessage = null) }
+            try {
+                val output = gemini.generateCustomPrompts(
+                    platformPreset = platformPreset,
+                    sceneIdea = sceneIdea,
+                    issuesContext = issuesContext,
+                    ruhiNoirMode = _uiState.value.ruhiNoirMode
+                )
+                _uiState.update { it.copy(isGeneratingPrompt = false, promptStudioOutput = output) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isGeneratingPrompt = false, errorMessage = e.localizedMessage ?: "Prompt generation failed.") }
+            }
+        }
+    }
+
+    fun updateVerifiedInsights(transform: (InstagramInsightInput) -> InstagramInsightInput) {
+        _uiState.update { it.copy(verifiedInsights = transform(it.verifiedInsights)) }
+    }
+
+    fun deleteProject(project: ProjectEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            project.thumbnailPath?.let { runCatching { File(it).delete() } }
+            runCatching { File(appContext.cacheDir, "frames/${project.id}").deleteRecursively() }
+            repository.deleteProject(project.id)
+        }
+    }
+
+    fun clearAllLocalData() {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.clearProjects()
+            repository.clearReferences()
+            settingsRepo.clearAll()
+            runCatching { File(appContext.filesDir, "refs").deleteRecursively() }
+            runCatching { File(appContext.cacheDir, "frames").deleteRecursively() }
+            runCatching { File(appContext.cacheDir, "exports").deleteRecursively() }
+            _uiState.update { StudioUiState(infoMessage = "All local projects, references, and cached media cleared.") }
+        }
+    }
+
+    fun updateSettings(transform: (StudioSettings) -> StudioSettings) {
+        viewModelScope.launch { settingsRepo.update(transform) }
+    }
+
+    private fun selectFramesForGemini(frames: List<ExtractedFrame>, cap: Int): List<ExtractedFrame> {
+        if (frames.size <= cap || cap <= 0) return frames
+        val mustHave = mutableSetOf<Int>()
+        mustHave.add(0)
+        mustHave.add(frames.lastIndex)
+        // Prioritize first 3 seconds hook & anomalies
+        frames.forEachIndexed { idx, f ->
+            if (f.timestampMs <= 3000L || f.isSceneChange || f.isBlackFrame || f.isFrozenFrame) {
+                if (mustHave.size < cap) mustHave.add(idx)
+            }
+        }
+        // Fill remaining evenly across timeline
+        if (mustHave.size < cap) {
+            val step = (frames.size - 1).toFloat() / (cap - 1).coerceAtLeast(1)
+            var i = 0f
+            while (mustHave.size < cap && i < frames.size) {
+                mustHave.add(i.toInt().coerceIn(0, frames.lastIndex))
+                i += step
+            }
+        }
+        return mustHave.sorted().take(cap).map { frames[it] }
+    }
+
+    private fun buildAutoImprovePlan(report: AnalysisReport, meta: VideoTechnicalMetadata): EditPlan {
+        val recStart = report.hookEvaluation?.recommendedStartMs?.coerceIn(0L, (meta.durationMs - 1000L).coerceAtLeast(0L)) ?: 0L
+        return EditPlan(
+            trimStartMs = recStart,
+            trimEndMs = meta.durationMs,
+            removeBlackFrames = meta.measuredBlackFrames > 0,
+            removeFrozenPauses = meta.measuredFrozenFrames > 2,
+            exposureOffset = 0.04f,
+            contrastFactor = 1.07f,
+            saturationFactor = 1.06f,
+            warmthOffset = 0.02f,
+            note = "Suggested trim start ${com.example.domain.formatTimecode(recStart)}, natural rich contrast/saturation, preserving original skin tone."
+        )
+    }
+}
