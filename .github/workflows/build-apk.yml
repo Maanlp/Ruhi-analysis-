@@ -2,14 +2,15 @@ name: Build Android APK & Release
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
+
   workflow_dispatch:
     inputs:
       build_type:
-        description: "Build variant (debug uses DebugAppCheckProvider, release uses reCAPTCHA Enterprise)"
-        required: false
-        default: "debug"
+        description: "Select APK Build Type"
         type: choice
+        required: true
+        default: debug
         options:
           - debug
           - release
@@ -20,116 +21,160 @@ permissions:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+
+    env:
+      VARIANT: ${{ inputs.build_type || 'debug' }}
+      APK: Ruhi-Noir-Reel-Intelligence-Pro.apk
+
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
+      - name: Setup JDK 21
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: '21'
 
-      - name: Verify pre-installed Android SDK & accept licenses
+      - name: Setup Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Prepare Android SDK
         run: |
-          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          echo "ANDROID_HOME=$SDK"
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          SDKMGR="$(command -v sdkmanager || ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | tail -n 1 || true)"
-          if [ -n "$SDKMGR" ]; then
-            echo "Using sdkmanager: $SDKMGR"
-            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
-            "$SDKMGR" "platform-tools" "platforms;android-36" > /dev/null 2>&1 || true
-          else
-            echo "sdkmanager not found; relying on pre-installed SDK components"
-          fi
+          set -eu
 
-      - name: Install Gradle 9.3.1
-        run: |
-          curl -fsSL https://services.gradle.org/distributions/gradle-9.3.1-bin.zip -o /tmp/gradle-9.3.1.zip
-          unzip -q /tmp/gradle-9.3.1.zip -d /tmp
-          /tmp/gradle-9.3.1/bin/gradle --version
+          manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
-      - name: Ensure debug keystore exists on CI runner
+          "$manager" \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
+
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+
+      - name: Check Firebase configuration
         env:
-          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          CONFIG: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-            printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
-            echo "Restored persistent debug.keystore from secret."
-          elif [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -alias androiddebugkey \
-                -storepass android \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
+          set -eu
+
+          file="app/google-services.json"
+
+          if [ -n "$CONFIG" ]; then
+            printf '%s' "$CONFIG" > "$file"
+            echo "Firebase configuration restored."
           fi
 
-      - name: Restore google-services.json from secret (if set)
-        env:
-          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
-        run: |
-          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
-            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
-            python3 -m json.tool app/google-services.json > /dev/null
-            echo "Restored and validated app/google-services.json from GitHub secret."
-          elif [ ! -f app/google-services.json ]; then
-            echo "::warning::app/google-services.json is missing! Add GOOGLE_SERVICES_JSON in GitHub Repository Secrets so Gemini AI analysis works in this APK."
-          else
-            python3 -m json.tool app/google-services.json > /dev/null
-            echo "Using repository app/google-services.json."
+          if [ ! -s "$file" ]; then
+            echo "::error::Add GOOGLE_SERVICES_JSON in GitHub Secrets."
+            exit 1
           fi
+
+          python3 -m json.tool "$file" > /dev/null
+
+          echo "Firebase JSON validated successfully."
 
       - name: Build Debug APK
-        if: ${{ inputs.build_type != 'release' }}
-        run: /tmp/gradle-9.3.1/bin/gradle :app:assamble release--no-daemon --stacktrace
+        if: env.VARIANT == 'debug'
+        env:
+          DEBUG_KEY: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -eu
+          umask 077
 
-      - name: Build Signed Release APK
-        if: ${{ inputs.build_type == 'release' }}
+          mkdir -p "$HOME/.android"
+
+          if [ -n "$DEBUG_KEY" ]; then
+
+            printf '%s' "$DEBUG_KEY" | base64 -d > debug.keystore
+            echo "Persistent debug keystore restored."
+
+          elif [ ! -s debug.keystore ] && [ -s debug.keystore.base64 ]; then
+
+            base64 -d debug.keystore.base64 > debug.keystore
+
+          elif [ ! -s debug.keystore ]; then
+
+            echo "::warning::Temporary signing key. Set DEBUG_KEYSTORE_BASE64 for repeat installs."
+
+            keytool -genkeypair \
+              -keystore debug.keystore \
+              -alias androiddebugkey \
+              -storepass android \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+
+          fi
+
+          cp debug.keystore "$HOME/.android/debug.keystore"
+
+          gradle :app:assembleDebug \
+            --no-daemon \
+            --stacktrace
+
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK"
+
+          echo "Debug APK built successfully."
+
+      - name: Build and Sign Release APK
+        if: env.VARIANT == 'release'
         env:
           KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
         run: |
-          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
-            echo "::error::Release build requires RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, and RELEASE_KEY_PASSWORD secrets."
-            exit 1
-          fi
-          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/my-upload-key.jks"
+          set -eu
+
+          : "${KEYSTORE_BASE64:?Missing RELEASE_KEYSTORE_BASE64}"
+          : "${STORE_PASSWORD:?Missing RELEASE_STORE_PASSWORD}"
+          : "${KEY_PASSWORD:?Missing RELEASE_KEY_PASSWORD}"
+
           export KEYSTORE_PATH="$GITHUB_WORKSPACE/my-upload-key.jks"
-          /tmp/gradle-9.3.1/bin/gradle :app:assembleRelease --no-daemon --stacktrace
 
-      - name: Rename APK for release
-        run: |
-          if [ "${{ inputs.build_type }}" = "release" ]; then
-            cp app/build/outputs/apk/release/app-release.apk Ruhi-Noir-Reel-Intelligence-Pro.apk
-          else
-            cp app/build/outputs/apk/debug/app-debug.apk Ruhi-Noir-Reel-Intelligence-Pro.apk
+          trap 'rm -f "$KEYSTORE_PATH"' EXIT
+
+          umask 077
+
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+
+          gradle :app:assembleRelease \
+            --no-daemon \
+            --stacktrace
+
+          src="app/build/outputs/apk/release/app-release.apk"
+
+          if [ ! -s "$src" ]; then
+            src="app/build/outputs/apk/release/app-release-unsigned.apk"
           fi
-          ls -lh Ruhi-Noir-Reel-Intelligence-Pro.apk
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Ruhi-Noir-APK
-          path: Ruhi-Noir-Reel-Intelligence-Pro.apk
+          args=()
 
-      - name: Publish APK to GitHub Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: "Ruhi Noir — Latest APK"
-          body: "Automated APK build from the `main` branch."
-          files: Ruhi-Noir-Reel-Intelligence-Pro.apk
-          make_latest: "true"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          if [ -n "$KEY_ALIAS" ]; then
+            args+=(--ks-key-alias "$KEY_ALIAS")
+          fi
+
+          apksigner sign \
+            --ks "$KEYSTORE_PATH" \
+            "${args[@]}" \
+            --ks-pass env:STORE_PASSWORD \
+            --key-pass env:KEY_PASSWORD \
+            --out "$APK" \
+            "$src"
+
+          echo "Signed Release APK created successfully."
+
+      - name: Verify APK and Display SHA Fingerprints
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "===================================="
+         
