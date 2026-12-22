@@ -66,9 +66,13 @@ jobs:
         run: |
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
-            echo "Restored app/google-services.json from GitHub secret."
+            python3 -m json.tool app/google-services.json > /dev/null
+            echo "Restored and validated app/google-services.json from GitHub secret."
           elif [ ! -f app/google-services.json ]; then
-            echo "::warning::app/google-services.json is missing! Gemini/Firebase AI Logic will fail inside this APK until GOOGLE_SERVICES_JSON secret is added."
+            echo "::warning::app/google-services.json is missing! Add GOOGLE_SERVICES_JSON in GitHub Repository Secrets so Gemini AI analysis works in this APK."
+          else
+            python3 -m json.tool app/google-services.json > /dev/null
+            echo "Using repository app/google-services.json."
           fi
 
       - name: Build Debug APK

@@ -334,39 +334,34 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 completed.add(AnalysisStage.REFERENCES)
 
-                // Stages 5, 6, 9, 10, 11, 12 via Firebase AI Logic Gemini multimodal
-                if (com.google.firebase.FirebaseApp.getApps(appContext).isEmpty()) {
-                    com.google.firebase.FirebaseApp.initializeApp(appContext)
-                }
-                if (com.google.firebase.FirebaseApp.getApps(appContext).isEmpty()) {
-                    throw IllegalStateException(
-                        "Firebase config (app/google-services.json) is missing from this APK build. " +
-                            "Use the AI Studio built-in APK/preview, or add GOOGLE_SERVICES_JSON in GitHub Actions Secrets before building the APK."
-                    )
-                }
+                // Stages 5..12: Audio & References already done; verify Firebase before Gemini multimodal call
+                ensureFirebaseReady()
                 setStage(AnalysisStage.VISUAL_QUALITY, "Running multimodal inspection (${geminiBitmaps.size} frames)...")
-                val report = gemini.analyzeVideo(
-                    projectId = projectId,
-                    metadata = metaWithCv,
-                    frames = updatedFrames,
-                    frameBitmaps = geminiBitmaps,
-                    referenceBitmaps = refBitmaps,
-                    audioResult = audioResult,
-                    mode = st.analysisMode,
-                    preset = st.processingPreset,
-                    language = st.reportLanguage,
-                    ruhiNoirMode = st.ruhiNoirMode,
-                    affiliateMode = st.affiliateMode,
-                    customWeights = currentSettings.customWeights,
-                    minAcceptableScore = currentSettings.minAcceptableScore,
-                    onStatus = { msg ->
-                        _uiState.update { cur ->
-                            cur.copy(pipeline = cur.pipeline.copy(statusDetail = msg))
+                val report = try {
+                    gemini.analyzeVideo(
+                        projectId = projectId,
+                        metadata = metaWithCv,
+                        frames = updatedFrames,
+                        frameBitmaps = geminiBitmaps,
+                        referenceBitmaps = refBitmaps,
+                        audioResult = audioResult,
+                        mode = st.analysisMode,
+                        preset = st.processingPreset,
+                        language = st.reportLanguage,
+                        ruhiNoirMode = st.ruhiNoirMode,
+                        affiliateMode = st.affiliateMode,
+                        customWeights = currentSettings.customWeights,
+                        minAcceptableScore = currentSettings.minAcceptableScore,
+                        onStatus = { msg ->
+                            _uiState.update { cur ->
+                                cur.copy(pipeline = cur.pipeline.copy(statusDetail = msg))
+                            }
                         }
-                    }
-                )
-                geminiBitmaps.forEach { it.second.recycle() }
-                refBitmaps.forEach { it.second.recycle() }
+                    )
+                } finally {
+                    geminiBitmaps.forEach { if (!it.second.isRecycled) it.second.recycle() }
+                    refBitmaps.forEach { if (!it.second.isRecycled) it.second.recycle() }
+                }
 
                 completed.addAll(
                     listOf(
@@ -434,7 +429,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(
                         pipeline = PipelineProgress(isRunning = false, completedStages = completed, statusDetail = "Failed"),
-                        errorMessage = e.localizedMessage ?: "Analysis failed. Check network connection and try again."
+                        errorMessage = formatAiError(e)
                     )
                 }
             }
@@ -638,6 +633,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             _uiState.update { it.copy(isGeneratingPrompt = true, errorMessage = null) }
             try {
+                ensureFirebaseReady()
                 val output = gemini.generateCustomPrompts(
                     platformPreset = platformPreset,
                     sceneIdea = sceneIdea,
@@ -648,8 +644,35 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _uiState.update { it.copy(isGeneratingPrompt = false, errorMessage = e.localizedMessage ?: "Prompt generation failed.") }
+                _uiState.update { it.copy(isGeneratingPrompt = false, errorMessage = formatAiError(e)) }
             }
+        }
+    }
+
+    private fun ensureFirebaseReady() {
+        if (com.google.firebase.FirebaseApp.getApps(appContext).isEmpty()) {
+            com.google.firebase.FirebaseApp.initializeApp(appContext)
+        }
+        if (com.google.firebase.FirebaseApp.getApps(appContext).isEmpty()) {
+            throw IllegalStateException(
+                "Firebase config (app/google-services.json) is missing from this APK. " +
+                    "Export the APK directly from AI Studio Settings, or add the GOOGLE_SERVICES_JSON secret in GitHub Actions and rebuild."
+            )
+        }
+    }
+
+    private fun formatAiError(e: Exception): String {
+        val msg = e.localizedMessage.orEmpty()
+        val lower = msg.lowercase()
+        return when {
+            "app check" in lower || "403" in lower ->
+                "App Check attestation failed (HTTP 403). Run the app from AI Studio preview/export or register this APK's debug token/SHA in Firebase Console."
+            "quota" in lower || "429" in lower || "resource_exhausted" in lower ->
+                "AI quota or rate limit reached. Please wait a moment or try Economy preset."
+            "google-services.json" in lower || "default firebaseapp is not initialized" in lower ->
+                "Firebase config (app/google-services.json) is missing from this APK. Export the APK directly from AI Studio Settings, or add GOOGLE_SERVICES_JSON in GitHub Actions Secrets and rebuild."
+            msg.isNotBlank() -> msg
+            else -> "Analysis failed. Check network connection and try again."
         }
     }
 
