@@ -91,7 +91,7 @@ jobs:
 
       - name: Build Debug APK
         if: ${{ inputs.build_type != 'release' }}
-        run: /tmp/gradle-9.3.1/bin/gradle :app:release--no-daemon --stacktrace
+        run: /tmp/gradle-9.3.1/bin/gradle :app:assamble release--no-daemon --stacktrace
 
       - name: Build Signed Release APK
         if: ${{ inputs.build_type == 'release' }}
