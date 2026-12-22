@@ -8,10 +8,12 @@ import com.example.domain.AudioAnalysisResult
 import com.example.domain.CategoryScore
 import com.example.domain.CriticalQualityGate
 import com.example.domain.ExtractedFrame
+import com.example.domain.FrameDefectMarker
 import com.example.domain.GenerationPromptBundle
 import com.example.domain.HookEvaluation
 import com.example.domain.InspectionCoverage
 import com.example.domain.IssueSeverity
+import com.example.domain.LocalTemporalSummary
 import com.example.domain.ProcessingPreset
 import com.example.domain.QualityCategory
 import com.example.domain.ReportLanguage
@@ -142,6 +144,10 @@ class GeminiAnalysisService {
                         "correctivePrompt" to Schema.string(),
                         "regenerationRecommendation" to Schema.string()
                     )
+                ),
+                "prioritizedEditPlan" to Schema.array(
+                    description = "Ordered step-by-step actionable editing fixes specific to observed timestamps",
+                    items = Schema.string()
                 )
             )
         )
@@ -155,6 +161,10 @@ class GeminiAnalysisService {
                 "Do not claim visual inspection proves a video is AI-generated; use careful phrases like 'observed synthetic-looking artifacts' and confidence levels. " +
                 "Never inflate scores to reach 9.5/10; grade honestly and objectively. " +
                 "When Ruhi Noir mode is active, preserve natural light-pink moisturized lips, authentic skin tone, pores, and micro-detail without beauty smoothing or body alteration. " +
+                "Never fabricate character identity similarity percentages (no face-embedding model is bundled). " +
+                "Mark lip-sync as unverified when no dedicated audiovisual alignment model result is provided. " +
+                "Use flagship smartphone / iPhone 17 Pro Max-style realism strictly as an aesthetic cinematography target, never as a claim about the recording device. " +
+                "Isolated sampled frames cannot prove complete motion, blinking, or physics correctness — state limitations honestly. " +
                 "Never claim a song is currently trending without real-time data."
         )
     }
@@ -229,6 +239,8 @@ class GeminiAnalysisService {
         affiliateMode: Boolean,
         customWeights: Map<String, Double>,
         minAcceptableScore: Double,
+        temporalSummary: LocalTemporalSummary? = null,
+        defectMarkers: List<FrameDefectMarker> = emptyList(),
         onStatus: (String) -> Unit = {}
     ): AnalysisReport {
         val langInstruction = when (language) {
@@ -244,16 +256,27 @@ class GeminiAnalysisService {
             appendLine("Resolution: ${metadata.effectiveWidth}x${metadata.effectiveHeight} (${metadata.orientationLabel}, AR ${metadata.displayAspectRatio}, rotation ${metadata.rotationDegrees}°)")
             appendLine("FPS: ${metadata.averageFps?.let { "%.2f".format(it) } ?: "Unknown"} | VFR detected: ${metadata.isVfrDetected ?: "Unknown"} | Timing outliers: ${metadata.timingIrregularityCount}")
             appendLine("Video codec: ${metadata.videoCodec ?: "Unknown"} | Bitrate: ${metadata.videoBitrateBps ?: 0} bps | HDR: ${metadata.isHdr} (${metadata.colorStandard ?: "N/A"} / ${metadata.colorTransfer ?: "N/A"})")
-            appendLine("Audio present: ${metadata.hasAudio} | Codec: ${metadata.audioCodec ?: "None"} | Sample rate: ${metadata.audioSampleRateHz ?: 0} Hz | Channels: ${metadata.audioChannelCount ?: 0}")
-            appendLine("CV frame scan (${frames.size} extracted): black=${metadata.measuredBlackFrames}, frozen=${metadata.measuredFrozenFrames}, duplicate=${metadata.measuredDuplicateFrames}, sceneChanges=${metadata.measuredSceneChanges}")
-            appendLine("Audio PCM stats: peak=${audioResult.peakDbfs?.let { "$it dBFS" } ?: "N/A"}, rms=${audioResult.rmsDbfs?.let { "$it dBFS" } ?: "N/A"}, clip=${audioResult.clippingPct?.let { "$it%" } ?: "N/A"}, silenceSegments=${audioResult.silenceSegments.size}")
+            appendLine("Audio present: ${metadata.hasAudio} | Intentionally silent: ${audioResult.isIntentionallySilent} | Codec: ${metadata.audioCodec ?: "None"} | Sample rate: ${metadata.audioSampleRateHz ?: 0} Hz | Channels: ${metadata.audioChannelCount ?: 0}")
+            appendLine("Audio PCM stats: peak=${audioResult.peakDbfs?.let { "$it dBFS" } ?: "N/A"}, rms=${audioResult.rmsDbfs?.let { "$it dBFS" } ?: "N/A"}, noiseFloor=${audioResult.noiseFloorDbfs?.let { "$it dBFS" } ?: "N/A"}, estSNR=${audioResult.snrEstimateDb?.let { "$it dB" } ?: "N/A"}, clip=${audioResult.clippingPct?.let { "$it%" } ?: "N/A"}, silenceSegments=${audioResult.silenceSegments.size}, abruptTransitions=${audioResult.abruptTransitionCount}")
+            appendLine("Lip-sync status: ${audioResult.lipSyncNote}")
             appendLine("Audio note: ${audioResult.measurementNote}")
-            appendLine("Frames submitted to Gemini: ${frameBitmaps.size} of ${metadata.estimatedFrameCount ?: "unknown"} estimated source frames.")
+            if (temporalSummary != null) {
+                appendLine("=== SEQUENTIAL LOCAL CV TELEMETRY (${temporalSummary.decoderName}) ===")
+                appendLine("Decoded=${temporalSummary.decodedFrameCount}, LocallyInspected=${temporalSummary.inspectedFrameCount}, Skipped=${temporalSummary.skippedFrameCount}, Time=${temporalSummary.processingTimeMs}ms")
+                appendLine("Anomalies: black=${temporalSummary.blackFrameTimestampsMs.size}, frozenRuns=${temporalSummary.frozenSegmentsCount}, duplicate=${temporalSummary.duplicateFramesCount}, flicker=${temporalSummary.flickerEventCount}, blurry=${temporalSummary.blurryFrameCount}, blocky=${temporalSummary.blockyFrameCount}, exposureShifts=${temporalSummary.exposureShiftCount}, sceneCuts=${temporalSummary.sceneCutTimestampsMs.size}")
+                appendLine("Cinematography avgs: luma=${"%.1f".format(temporalSummary.avgLuminance)}/255, contrast=${"%.1f".format(temporalSummary.avgContrast)}, sat=${"%.2f".format(temporalSummary.avgSaturation)}, sharp=${"%.1f".format(temporalSummary.avgSharpness)}, noise=${"%.2f".format(temporalSummary.avgNoiseEstimate)}, blockiness=${"%.2f".format(temporalSummary.avgBlockiness)}, warmth=${"%.2f".format(temporalSummary.avgWarmthIndex)}, lumaRange=${"%.1f".format(temporalSummary.dynamicRangeProxy)}")
+                if (defectMarkers.isNotEmpty()) {
+                    appendLine("Top measured markers: " + defectMarkers.take(12).joinToString("; ") { "${it.type}@${formatTimecode(it.timestampMs)} (${it.evidence})" })
+                }
+            } else {
+                appendLine("CV frame scan (${frames.size} extracted): black=${metadata.measuredBlackFrames}, frozen=${metadata.measuredFrozenFrames}, duplicate=${metadata.measuredDuplicateFrames}, sceneChanges=${metadata.measuredSceneChanges}")
+            }
+            appendLine("Frames submitted to Gemini (semantic visual audit): ${frameBitmaps.size} of ${metadata.estimatedFrameCount ?: "unknown"} estimated source frames.")
         }
 
         val prompt = content {
             text(
-                "Perform a ${mode.title} inspection of this short-form video.\n" +
+                "Perform a ${mode.title} Phase 2 forensic inspection of this short-form video.\n" +
                     "$langInstruction\n" +
                     "Ruhi Noir Character Consistency Mode: $ruhiNoirMode\n" +
                     "Fashion / Affiliate Reel Mode: $affiliateMode\n" +
@@ -261,10 +284,14 @@ class GeminiAnalysisService {
                     metaBlock + "\n" +
                     "All timestamps MUST be between 0 and ${metadata.durationMs} ms. " +
                     "Always include all 10 score keys (photorealism, hook, motion, character, retention, technical, color, camera, audio, ending). " +
-                    "Mark 'character' applicable=false if no character references or visible human subject. Mark 'audio' applicable=false if silent video looks intentional. " +
-                    "Always evaluate critical gates (severe facial identity drift, major anatomical distortion, severe temporal morphing, physics violations, corrupted video, lip-sync mismatch, severe artifacts, altered outfit, continuity errors). " +
-                    "Include 4-6 song recommendations across relevant moods (do NOT claim they are trending). " +
-                    "Generate a complete English promptBundle (Google Flow/Veo style) fixing observed defects."
+                    "Mark 'character' applicable=false if no character references or visible human subject. " +
+                    "If 'Intentionally silent' is true or no audio track exists, mark 'audio' applicable=false (do NOT penalize silent videos). " +
+                    "CHARACTER IDENTITY: inspect facial structure, eyes, eyebrows, nose, lips, jawline, skin tone, hairstyle, body proportions, outfit, jewellery & accessories across frames vs uploaded references — detect temporal drift with timestamps, NEVER invent similarity percentages. " +
+                    "AI REALISM & TEMPORAL CHECKS: evaluate unnatural blinking/expressions, anatomy, hands/fingers, plastic skin smoothing, texture flicker, body/fabric/hair motion, background warp, lighting/shadow consistency, and motion discontinuity. " +
+                    "CINEMATOGRAPHY: evaluate exposure, white balance, dynamic range, skin tone, saturation, contrast, sharpness, noise, compression artifacts, fabric texture, framing, stability, continuity — using flagship smartphone (iPhone 17 Pro Max-style) realism strictly as an aesthetic benchmark. " +
+                    "INSTAGRAM REELS: evaluate 3s hook, scroll-stop potential, storytelling, pacing/shot duration, curiosity, repetition, retention risks, ending payoff, seamless loop, shareability/replay — clearly label retention as a creative ESTIMATE, not real Instagram Insights. " +
+                    "Evaluate critical gates (severe facial identity drift, major anatomical distortion, severe temporal morphing, physics violations, corrupted video, lip-sync mismatch, severe artifacts, altered outfit, continuity errors). " +
+                    "Provide a prioritizedEditPlan array (highest-impact timestamp-specific fixes first), 4-6 mood-matched songRecommendations (do NOT claim trending), and a complete English Google Flow/Veo promptBundle fixing observed defects."
             )
 
             if (referenceBitmaps.isNotEmpty()) {
@@ -278,11 +305,12 @@ class GeminiAnalysisService {
             text("EXTRACTED SOURCE FRAMES IN CHRONOLOGICAL ORDER (${frameBitmaps.size} frames):")
             frameBitmaps.forEach { (frame, bmp) ->
                 text(
-                    "Frame #${frame.index} at ${frame.timestampMs}ms (${formatTimecode(frame.timestampMs)}) " +
+                    "Frame #${frame.index} (decoded #${frame.decodedFrameIndex}) at ${frame.timestampMs}ms (${formatTimecode(frame.timestampMs)}) " +
                         "[luma=${"%.0f".format(frame.luminanceMean)}, contrast=${"%.0f".format(frame.contrastStdDev)}, " +
                         "sat=${"%.2f".format(frame.saturationMean)}, hiClip=${"%.1f".format(frame.highlightClipPct)}%, " +
-                        "sharp=${"%.1f".format(frame.sharpnessScore)}, delta=${"%.1f".format(frame.motionDeltaFromPrev)}, " +
-                        "black=${frame.isBlackFrame}, frozen=${frame.isFrozenFrame}, dup=${frame.isDuplicateFrame}, sceneCut=${frame.isSceneChange}]"
+                        "sharp=${"%.1f".format(frame.sharpnessScore)}, noise=${"%.2f".format(frame.noiseEstimate)}, block=${"%.2f".format(frame.blockinessScore)}, " +
+                        "warmth=${"%.2f".format(frame.warmthIndex)}, delta=${"%.1f".format(frame.motionDeltaFromPrev)}, flicker=${"%.1f".format(frame.flickerDelta)}, " +
+                        "black=${frame.isBlackFrame}, frozen=${frame.isFrozenFrame}, dup=${frame.isDuplicateFrame}, blur=${frame.isBlurryFrame}, expJump=${frame.isExposureJump}, sceneCut=${frame.isSceneChange}]"
                 )
                 image(bmp)
             }
@@ -314,10 +342,14 @@ class GeminiAnalysisService {
             ruhiNoirMode = ruhiNoirMode,
             affiliateMode = affiliateMode,
             metadata = metadata,
+            frames = frames,
+            audioResult = audioResult,
             totalExtracted = frames.size,
             geminiFrames = frameBitmaps.size,
             customWeights = customWeights,
-            minAcceptableScore = minAcceptableScore
+            minAcceptableScore = minAcceptableScore,
+            temporalSummary = temporalSummary,
+            defectMarkers = defectMarkers
         )
     }
 
@@ -352,15 +384,19 @@ class GeminiAnalysisService {
         ruhiNoirMode: Boolean,
         affiliateMode: Boolean,
         metadata: VideoTechnicalMetadata,
+        frames: List<ExtractedFrame>,
+        audioResult: AudioAnalysisResult,
         totalExtracted: Int,
         geminiFrames: Int,
         customWeights: Map<String, Double>,
-        minAcceptableScore: Double
+        minAcceptableScore: Double,
+        temporalSummary: LocalTemporalSummary?,
+        defectMarkers: List<FrameDefectMarker>
     ): AnalysisReport {
         val obj = JSONObject(rawJson)
         val dur = metadata.durationMs.coerceAtLeast(1L)
 
-        // Parse & validate category scores
+        // Parse & validate category scores (silent videos never penalized on audio)
         val rawScoresMap = mutableMapOf<String, CategoryScore>()
         val sArr = obj.optJSONArray("scores")
         if (sArr != null) {
@@ -368,7 +404,8 @@ class GeminiAnalysisService {
                 val item = sArr.optJSONObject(i) ?: continue
                 val key = item.optString("key").lowercase().trim()
                 val cat = QualityCategory.entries.firstOrNull { it.key == key } ?: continue
-                val applicable = item.optBoolean("applicable", true)
+                val silentOverride = cat == QualityCategory.AUDIO && (!audioResult.hasAudio || audioResult.isIntentionallySilent)
+                val applicable = !silentOverride && item.optBoolean("applicable", true)
                 val rawScore = if (item.has("score") && !item.isNull("score")) item.optDouble("score").coerceIn(0.0, 10.0) else null
                 rawScoresMap[key] = CategoryScore(
                     key = cat.key,
@@ -376,8 +413,8 @@ class GeminiAnalysisService {
                     score = if (applicable) rawScore else null,
                     weightPercent = customWeights[cat.key] ?: cat.defaultWeight,
                     applicable = applicable && rawScore != null,
-                    confidence = item.optString("confidence", "Medium"),
-                    summary = item.optString("summary", "")
+                    confidence = if (silentOverride) "N/A" else item.optString("confidence", "Medium"),
+                    summary = if (silentOverride) "Silent video — excluded from weighted denominator (no score penalty)." else item.optString("summary", "")
                 )
             }
         }
@@ -389,7 +426,9 @@ class GeminiAnalysisService {
                 weightPercent = customWeights[cat.key] ?: cat.defaultWeight,
                 applicable = false,
                 confidence = "Low",
-                summary = "Not evaluated in this pass."
+                summary = if (cat == QualityCategory.AUDIO && (!audioResult.hasAudio || audioResult.isIntentionallySilent)) {
+                    "Silent video — excluded from weighted denominator (no score penalty)."
+                } else "Unverified / not evaluated in this pass."
             )
         }
         val normalized = WeightedScoringEngine.normalizedWeights(completeScores, customWeights)
@@ -398,7 +437,7 @@ class GeminiAnalysisService {
         }
         val overallScore = WeightedScoringEngine.calculateWeightedScore(weightedScores, customWeights)
 
-        // Parse issues clamped to actual duration
+        // Parse issues clamped to actual duration and linked to nearest extracted frame
         val issues = mutableListOf<TimestampedIssue>()
         val iArr = obj.optJSONArray("issues")
         if (iArr != null) {
@@ -412,13 +451,16 @@ class GeminiAnalysisService {
                     "MODERATE" -> IssueSeverity.MODERATE
                     else -> IssueSeverity.MINOR
                 }
+                val nearestFrame = if (frames.isNotEmpty()) {
+                    frames.indices.minByOrNull { idx -> kotlin.math.abs(frames[idx].timestampMs - sMs) }
+                } else null
                 issues.add(
                     TimestampedIssue(
                         id = "ISS-%02d".format(i + 1),
                         category = it.optString("category", "Visual Quality"),
                         startMs = sMs,
                         endMs = eMs,
-                        representativeFrameIndex = null,
+                        representativeFrameIndex = nearestFrame,
                         severity = sev,
                         confidence = it.optString("confidence", "Medium"),
                         description = it.optString("description", ""),
@@ -517,8 +559,15 @@ class GeminiAnalysisService {
             )
         }
 
+        val editPlanSteps = obj.optJSONArray("prioritizedEditPlan").toStringList()
+
+        val locallyInspected = temporalSummary?.inspectedFrameCount ?: totalExtracted
+        val skippedFrames = temporalSummary?.skippedFrameCount ?: 0
+        val procMs = temporalSummary?.processingTimeMs ?: 0L
+        val decoderUsed = temporalSummary?.decoderName ?: "MediaMetadataRetriever"
+        val usedSeq = temporalSummary?.usedSequentialMediaCodec ?: false
         val coveragePct = metadata.estimatedFrameCount?.takeIf { it > 0 }?.let { total ->
-            (((geminiFrames.toDouble() / total) * 100.0).coerceIn(0.0, 100.0) * 10.0).toInt() / 10.0
+            (((locallyInspected.toDouble() / total) * 100.0).coerceIn(0.0, 100.0) * 10.0).toInt() / 10.0
         }
 
         return AnalysisReport(
@@ -533,9 +582,16 @@ class GeminiAnalysisService {
             coverage = InspectionCoverage(
                 totalSourceFramesEstimated = metadata.estimatedFrameCount,
                 extractedFrames = totalExtracted,
-                cvEvaluatedFrames = totalExtracted,
+                cvEvaluatedFrames = locallyInspected,
                 geminiEvaluatedFrames = geminiFrames,
-                coveragePercentEstimated = coveragePct
+                coveragePercentEstimated = coveragePct,
+                skippedFrames = skippedFrames,
+                processingTimeMs = procMs,
+                decoderUsed = decoderUsed,
+                usedSequentialMediaCodec = usedSeq,
+                identityModelAvailable = false,
+                lipSyncModelAvailable = false,
+                limitations = temporalSummary?.limitations.orEmpty()
             ),
             categoryScores = weightedScores,
             overallWeightedScore = overallScore,
@@ -558,7 +614,12 @@ class GeminiAnalysisService {
             timelineSegments = timeline,
             songRecommendations = songs,
             promptBundle = promptBundle,
-            apiUsageNote = "Executed via Firebase AI Logic ($modelUsed) • $geminiFrames frames + ${metadata.displayName} telemetry. Provider token billing unavailable on client."
+            apiUsageNote = "Executed via Firebase AI Logic ($modelUsed) • $locallyInspected local frames ($decoderUsed) • $geminiFrames frames sent to Gemini. Provider token billing unavailable on client.",
+            temporalSummary = temporalSummary,
+            defectMarkers = defectMarkers,
+            prioritizedEditPlan = editPlanSteps,
+            identityVerificationStatus = "Visual continuity evaluated via Gemini on sampled frames + uploaded references (no on-device face-embedding model bundled; no fabricated similarity %).",
+            lipSyncVerificationStatus = audioResult.lipSyncNote
         )
     }
 

@@ -278,15 +278,20 @@ fun AnalyzeVideoScreen(
                             color = MaterialTheme.colorScheme.surfaceContainerHigh
                         ) {
                             Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                val plannedExtract = when (uiState.processingPreset) {
+                                val isFullFrame = uiState.analysisMode == AnalysisMode.FULL_FRAME
+                                val plannedThumbs = when (uiState.processingPreset) {
                                     ProcessingPreset.ECONOMY -> 12
                                     ProcessingPreset.BALANCED -> 24
-                                    ProcessingPreset.EXPERT -> 36
+                                    ProcessingPreset.EXPERT -> if (isFullFrame) 48 else 36
                                 }
                                 val plannedGemini = minOf(uiState.analysisMode.maxGeminiFrames, uiState.processingPreset.maxFrameCap)
                                 Text("PRE-FLIGHT ESTIMATE", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                                 Text(
-                                    "Mode: ${uiState.analysisMode.title} • Up to $plannedExtract local CV frames • Up to $plannedGemini frames sent to Gemini (${if (uiState.processingPreset.useExpertModel) "gemini-4-hydrogen w/ failover" else "gemini-3.5-flash-lite"}).",
+                                    if (isFullFrame) {
+                                        "Mode: Full Frame Analysis • EVERY decoded frame inspected locally via MediaCodec (up to $plannedThumbs thumbnails saved) • Up to $plannedGemini frames sent to Gemini (${if (uiState.processingPreset.useExpertModel) "gemini-4-hydrogen w/ failover" else "gemini-3.5-flash-lite"})."
+                                    } else {
+                                        "Mode: ${uiState.analysisMode.title} • Sequential MediaCodec scan (${uiState.samplingOption.label}, up to $plannedThumbs thumbnails) • Up to $plannedGemini frames sent to Gemini (${if (uiState.processingPreset.useExpertModel) "gemini-4-hydrogen w/ failover" else "gemini-3.5-flash-lite"})."
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -449,21 +454,42 @@ fun AnalyzeVideoScreen(
                             }
                         }
 
-                        // Coverage Transparency Strip
+                        // Coverage Transparency Strip (Local vs Gemini)
                         Surface(
                             shape = MaterialTheme.shapes.medium,
                             color = MaterialTheme.colorScheme.surfaceContainerHigh
                         ) {
-                            Row(
+                            Column(
                                 modifier = Modifier.fillMaxWidth().padding(10.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        "Local CV: ${report.coverage.cvEvaluatedFrames} • Saved: ${report.coverage.extractedFrames} • Skipped: ${report.coverage.skippedFrames} • Gemini: ${report.coverage.geminiEvaluatedFrames}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        report.coverage.coveragePercentEstimated?.let { "~${it}% local" } ?: "Partial",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = VerdictAmber
+                                    )
+                                }
                                 Text(
-                                    "Extracted: ${report.coverage.extractedFrames} • CV: ${report.coverage.cvEvaluatedFrames} • Gemini: ${report.coverage.geminiEvaluatedFrames}",
-                                    style = MaterialTheme.typography.labelSmall
+                                    "Decoder: ${report.coverage.decoderUsed} • Time: ${"%.2f".format(report.coverage.processingTimeMs / 1000.0)}s",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                                 Text(
-                                    report.coverage.coveragePercentEstimated?.let { "~${it}% est." } ?: "Partial sample",
+                                    "Identity: ${report.identityVerificationStatus}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    "Lip-Sync: ${report.lipSyncVerificationStatus}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = VerdictAmber
                                 )
@@ -483,6 +509,52 @@ fun AnalyzeVideoScreen(
                                 Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Export JSON")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Measured Temporal & Cinematography Telemetry Card
+            report.temporalSummary?.let { ts ->
+                item {
+                    StudioCard {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            SectionHeader("Measured Temporal & Cinematography", "Local sequential metrics (separate from AI judgment)")
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MetricTile("Black", "${ts.blackFrameTimestampsMs.size}", Modifier.weight(1f), accentColor = if (ts.blackFrameTimestampsMs.isNotEmpty()) VerdictCrimson else VerdictEmerald)
+                                MetricTile("Frozen Runs", "${ts.frozenSegmentsCount}", Modifier.weight(1f), accentColor = if (ts.frozenSegmentsCount > 0) VerdictAmber else VerdictEmerald)
+                                MetricTile("Flicker", "${ts.flickerEventCount}", Modifier.weight(1f), accentColor = if (ts.flickerEventCount > 0) VerdictAmber else VerdictEmerald)
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MetricTile("Duplicates", "${ts.duplicateFramesCount}", Modifier.weight(1f))
+                                MetricTile("Blur Frames", "${ts.blurryFrameCount}", Modifier.weight(1f))
+                                MetricTile("Scene Cuts", "${ts.sceneCutTimestampsMs.size}", Modifier.weight(1f))
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MetricTile("Avg Noise", "%.2f".format(ts.avgNoiseEstimate), Modifier.weight(1f))
+                                MetricTile("Blockiness", "%.2f".format(ts.avgBlockiness), Modifier.weight(1f))
+                                MetricTile("Luma Range", "%.0f".format(ts.dynamicRangeProxy), Modifier.weight(1f))
+                            }
+                            if (ts.limitations.isNotEmpty()) {
+                                Text("ANALYSIS LIMITATIONS", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                ts.limitations.forEach { lim ->
+                                    Text("• $lim", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Prioritized Editing Plan
+            if (report.prioritizedEditPlan.isNotEmpty()) {
+                item {
+                    StudioCard {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SectionHeader("Prioritized Editing Plan", "Ordered by impact on realism & retention")
+                            report.prioritizedEditPlan.forEachIndexed { idx, step ->
+                                Text("${idx + 1}. $step", style = MaterialTheme.typography.bodySmall)
                             }
                         }
                     }

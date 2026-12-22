@@ -170,6 +170,36 @@ private fun AudioTelemetryCard(title: String, audio: AudioAnalysisResult) {
                         accentColor = if ((audio.clippingPct ?: 0.0) > 0.2) VerdictAmber else VerdictEmerald
                     )
                 }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MetricTile("Noise Floor", audio.noiseFloorDbfs?.let { "$it dB" } ?: "N/A", Modifier.weight(1f))
+                    MetricTile(
+                        "Est. SNR",
+                        audio.snrEstimateDb?.let { "$it dB" } ?: "N/A",
+                        Modifier.weight(1f),
+                        accentColor = if (audio.snrEstimateDb != null && audio.snrEstimateDb < 10.0) VerdictAmber else MaterialTheme.colorScheme.onSurface
+                    )
+                    MetricTile(
+                        "Abrupt Cuts",
+                        "${audio.abruptTransitionCount}",
+                        Modifier.weight(1f),
+                        accentColor = if (audio.abruptTransitionCount > 2) VerdictAmber else VerdictEmerald
+                    )
+                }
+                if (audio.speechClarityNote.isNotBlank()) {
+                    Text(audio.speechClarityNote, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Text(
+                    "Lip-Sync: ${if (audio.lipSyncVerified) "Verified" else "Unverified"} — ${audio.lipSyncNote}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (audio.lipSyncVerified) VerdictEmerald else VerdictAmber
+                )
+                if (audio.abruptTransitionTimestampsMs.isNotEmpty()) {
+                    Text(
+                        "Abrupt jumps: " + audio.abruptTransitionTimestampsMs.take(6).joinToString(", ") { formatTimecode(it) },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 if (audio.silenceSegments.isNotEmpty()) {
                     Text("DETECTED SILENCE SEGMENTS", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     audio.silenceSegments.forEach { seg ->

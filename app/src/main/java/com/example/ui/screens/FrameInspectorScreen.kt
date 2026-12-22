@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,11 +27,14 @@ import androidx.compose.material.icons.automirrored.outlined.CompareArrows
 import androidx.compose.material.icons.automirrored.outlined.NavigateBefore
 import androidx.compose.material.icons.automirrored.outlined.NavigateNext
 import androidx.compose.material.icons.outlined.BurstMode
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.FaceRetouchingNatural
 import androidx.compose.material.icons.outlined.ZoomOutMap
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -53,12 +55,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.data.local.ReferenceImageEntity
 import com.example.domain.StudioDestination
 import com.example.domain.formatTimecode
 import com.example.ui.StudioUiState
 import com.example.ui.components.EmptyStatePanel
 import com.example.ui.components.MetricTile
 import com.example.ui.components.SectionHeader
+import com.example.ui.components.SeverityBadge
 import com.example.ui.components.StudioCard
 import com.example.ui.theme.VerdictAmber
 import com.example.ui.theme.VerdictCrimson
@@ -72,11 +76,22 @@ private enum class CropPreset(val label: String, val scale: Float, val pivotY: F
     DETAIL("Fabric / Lower", 2.4f, 0.80f)
 }
 
+private enum class FrameFilter(val label: String) {
+    ALL("All"),
+    DEFECTS("Defects"),
+    CUTS("Scene Cuts"),
+    GEMINI("Gemini Eval"),
+    BLACK_FROZEN("Black / Frozen"),
+    BLUR_NOISE("Blur / Exposure")
+}
+
 @Composable
 fun FrameInspectorScreen(
     uiState: StudioUiState,
+    references: List<ReferenceImageEntity> = emptyList(),
     onSelectFrame: (Int) -> Unit,
     onSetCompareFrame: (Int?) -> Unit,
+    onExtractFrame: (Long) -> Unit = {},
     onNavigate: (StudioDestination) -> Unit
 ) {
     val frames = uiState.extractedFrames
@@ -85,7 +100,7 @@ fun FrameInspectorScreen(
             SectionHeader("Frame Inspector", "True extracted frames with CV telemetry", Icons.Outlined.BurstMode)
             EmptyStatePanel(
                 title = "No frames extracted yet",
-                description = "Run an analysis on your selected video to decode actual timestamped frames, measure sharpness/exposure/motion deltas, and inspect face or hand crops.",
+                description = "Run an analysis on your selected video to decode actual timestamped frames via MediaCodec, inspect sharpness/noise/blockiness/flicker telemetry, and compare with Ruhi references.",
                 actionLabel = "Go to Analyze",
                 onAction = { onNavigate(StudioDestination.ANALYZE) },
                 icon = Icons.Outlined.BurstMode
@@ -94,9 +109,41 @@ fun FrameInspectorScreen(
         return
     }
 
+    var filter by remember { mutableStateOf(FrameFilter.ALL) }
+    var compareWithRef by remember { mutableStateOf(false) }
+    val activeRef = remember(references, uiState.ruhiNoirMode) {
+        val tag = if (uiState.ruhiNoirMode) "RUHI_NOIR" else "UNIVERSAL"
+        references.firstOrNull { it.modeTag == tag && it.authorized && File(it.localPath).exists() }
+            ?: references.firstOrNull { it.authorized && File(it.localPath).exists() }
+    }
+
+    val filteredFrames = remember(frames, filter) {
+        when (filter) {
+            FrameFilter.ALL -> frames
+            FrameFilter.DEFECTS -> frames.filter {
+                it.isBlackFrame || it.isDuplicateFrame || it.isFrozenFrame || it.isBlurryFrame || it.isExposureJump || it.flickerDelta > 14f
+            }
+            FrameFilter.CUTS -> frames.filter { it.isSceneChange }
+            FrameFilter.GEMINI -> frames.filter { it.submittedToGemini }
+            FrameFilter.BLACK_FROZEN -> frames.filter { it.isBlackFrame || it.isFrozenFrame || it.isDuplicateFrame }
+            FrameFilter.BLUR_NOISE -> frames.filter { it.isBlurryFrame || it.isExposureJump || it.blockinessScore > 0.35f }
+        }.ifEmpty { frames }
+    }
+
     val activeIdx = uiState.selectedFrameIndex.coerceIn(0, frames.lastIndex)
     val frame = frames[activeIdx]
-    val compareFrame = uiState.compareFrameIndex?.let { frames.getOrNull(it) }
+    val compareFrame = if (!compareWithRef) uiState.compareFrameIndex?.let { frames.getOrNull(it) } else null
+
+    val frameMarkers = remember(uiState.defectMarkers, frame.timestampMs) {
+        uiState.defectMarkers.filter { m ->
+            frame.timestampMs in (m.timestampMs - 300L)..(m.endMs + 300L)
+        }
+    }
+    val frameAiIssues = remember(uiState.activeReport, frame.timestampMs, activeIdx) {
+        uiState.activeReport?.issues?.filter { iss ->
+            iss.representativeFrameIndex == activeIdx || frame.timestampMs in (iss.startMs - 300L)..(iss.endMs + 300L)
+        }.orEmpty()
+    }
 
     var zoomScale by remember(activeIdx) { mutableFloatStateOf(1f) }
     var offsetX by remember(activeIdx) { mutableFloatStateOf(0f) }
@@ -111,7 +158,7 @@ fun FrameInspectorScreen(
         item {
             SectionHeader(
                 title = "Frame Inspector",
-                subtitle = "${frames.size} decoded frames • ${frames.count { it.submittedToGemini }} sent to Gemini",
+                subtitle = "${uiState.temporalSummary?.inspectedFrameCount ?: frames.size} local CV • ${frames.size} saved • ${frames.count { it.submittedToGemini }} sent to Gemini",
                 icon = Icons.Outlined.BurstMode
             )
         }
@@ -119,17 +166,18 @@ fun FrameInspectorScreen(
         // Coverage disclosure strip
         item {
             val estTotal = uiState.currentMetadata?.estimatedFrameCount
+            val localCount = uiState.temporalSummary?.inspectedFrameCount ?: frames.size
             val covText = if (estTotal != null && estTotal > 0) {
-                "~${"%.1f".format((frames.count { it.submittedToGemini }.toDouble() / estTotal) * 100.0)}% semantic"
-            } else "Partial sample"
+                "~${"%.1f".format((localCount.toDouble() / estTotal) * 100.0)}% local"
+            } else "Partial"
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MetricTile("Source Est.", estTotal?.toString() ?: "N/A", Modifier.weight(1f))
-                MetricTile("Extracted", frames.size.toString(), Modifier.weight(1f))
-                MetricTile("Gemini Eval", frames.count { it.submittedToGemini }.toString(), Modifier.weight(1f), tag = covText)
+                MetricTile("Local CV", localCount.toString(), Modifier.weight(1f), tag = covText)
+                MetricTile("Saved", frames.size.toString(), Modifier.weight(1f))
+                MetricTile("Gemini Eval", frames.count { it.submittedToGemini }.toString(), Modifier.weight(1f))
             }
         }
 
-        // Crop presets + compare toggle
+        // Crop presets + frame/reference compare toggles
         item {
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -151,6 +199,7 @@ fun FrameInspectorScreen(
                 FilterChip(
                     selected = compareFrame != null,
                     onClick = {
+                        compareWithRef = false
                         if (compareFrame == null) {
                             onSetCompareFrame((activeIdx + 1).coerceAtMost(frames.lastIndex))
                         } else {
@@ -158,14 +207,61 @@ fun FrameInspectorScreen(
                         }
                     },
                     leadingIcon = { Icon(Icons.AutoMirrored.Outlined.CompareArrows, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    label = { Text(if (compareFrame == null) "Compare" else "Single") }
+                    label = { Text(if (compareFrame == null) "Compare A/B" else "Single") }
                 )
+                if (activeRef != null) {
+                    FilterChip(
+                        selected = compareWithRef,
+                        onClick = {
+                            compareWithRef = !compareWithRef
+                            if (compareWithRef) onSetCompareFrame(null)
+                        },
+                        leadingIcon = { Icon(Icons.Outlined.FaceRetouchingNatural, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("Ref Compare") }
+                    )
+                }
             }
         }
 
-        // Viewport (Single Zoomable OR Side-by-Side)
+        // Viewport (Single Zoomable OR Side-by-Side Frame / Reference)
         item {
-            if (compareFrame == null) {
+            if (compareWithRef && activeRef != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(260.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(
+                        "FRAME • ${formatTimecode(frame.timestampMs)}" to frame.filePath,
+                        "REF • ${activeRef.label}" to activeRef.localPath
+                    ).forEach { (label, path) ->
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxSize()
+                                .clip(MaterialTheme.shapes.medium)
+                                .background(Color.Black)
+                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
+                        ) {
+                            AsyncImage(
+                                model = File(path),
+                                contentDescription = label,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(6.dp)
+                                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+            } else if (compareFrame == null) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -206,7 +302,7 @@ fun FrameInspectorScreen(
                         color = Color.Black.copy(alpha = 0.7f)
                     ) {
                         Text(
-                            text = "#${frame.index} • ${formatTimecode(frame.timestampMs)} • ${"%.1f".format(zoomScale)}x",
+                            text = "#${frame.decodedFrameIndex} • ${formatTimecode(frame.timestampMs)} • ${"%.1f".format(zoomScale)}x",
                             style = MaterialTheme.typography.labelMedium,
                             color = Color.White,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -269,7 +365,7 @@ fun FrameInspectorScreen(
             }
         }
 
-        // Frame stepping controls
+        // Frame stepping + high-res extract
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -285,7 +381,7 @@ fun FrameInspectorScreen(
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        "Frame ${activeIdx + 1} / ${frames.size}  (${formatTimecode(frame.timestampMs)})",
+                        "Saved ${activeIdx + 1} / ${frames.size}  (${formatTimecode(frame.timestampMs)})",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -293,6 +389,9 @@ fun FrameInspectorScreen(
                         if (frame.isBlackFrame) add("BLACK")
                         if (frame.isDuplicateFrame) add("DUPLICATE")
                         if (frame.isFrozenFrame) add("FROZEN")
+                        if (frame.isBlurryFrame) add("BLUR")
+                        if (frame.flickerDelta > 14f) add("FLICKER")
+                        if (frame.isExposureJump) add("EXP JUMP")
                         if (frame.isSceneChange) add("SCENE CUT")
                     }
                     if (flags.isNotEmpty()) {
@@ -311,17 +410,43 @@ fun FrameInspectorScreen(
                     Icon(Icons.AutoMirrored.Outlined.NavigateNext, contentDescription = "Next frame")
                 }
             }
+            OutlinedButton(
+                onClick = { onExtractFrame(frame.timestampMs) },
+                modifier = Modifier.fillMaxWidth().testTag("extract_frame_btn")
+            ) {
+                Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Extract Full-Res Frame (${formatTimecode(frame.timestampMs)})")
+            }
         }
 
-        // Filmstrip selector
+        // Categorized defect filter chips
+        item {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FrameFilter.entries.forEach { fOpt ->
+                    FilterChip(
+                        selected = filter == fOpt,
+                        onClick = { filter = fOpt },
+                        label = { Text(fOpt.label) }
+                    )
+                }
+            }
+        }
+
+        // Filmstrip selector with defect marker dots
         item {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(frames, key = { it.index }) { f ->
+                items(filteredFrames, key = { it.index }) { f ->
                     val selected = f.index == activeIdx
+                    val hasDefect = f.isBlackFrame || f.isFrozenFrame || f.isBlurryFrame || f.isExposureJump || f.flickerDelta > 14f
                     val borderCol = when {
                         selected -> MaterialTheme.colorScheme.primary
                         f.isBlackFrame -> VerdictCrimson
-                        f.isSceneChange -> VerdictAmber
+                        hasDefect -> VerdictAmber
+                        f.isSceneChange -> VerdictEmerald
                         else -> MaterialTheme.colorScheme.outlineVariant
                     }
                     Column(
@@ -348,6 +473,16 @@ fun FrameInspectorScreen(
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
                             )
+                            if (hasDefect) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(4.dp)
+                                        .size(8.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(if (f.isBlackFrame) VerdictCrimson else VerdictAmber)
+                                )
+                            }
                         }
                         Spacer(Modifier.height(3.dp))
                         Text(
@@ -355,6 +490,46 @@ fun FrameInspectorScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                }
+            }
+        }
+
+        // Evidence supporting defects at this frame timestamp
+        if (frameMarkers.isNotEmpty() || frameAiIssues.isNotEmpty()) {
+            item {
+                StudioCard {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SectionHeader("Defect Evidence at ${formatTimecode(frame.timestampMs)}", "Local CV measurements & AI findings")
+                        frameMarkers.forEach { m ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                SeverityBadge(m.severity)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("${m.type} (${m.category})", style = MaterialTheme.typography.titleSmall)
+                                    Text(m.evidence, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                        frameAiIssues.forEach { iss ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                SeverityBadge(iss.severity)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("${iss.category} (AI • Conf: ${iss.confidence})", style = MaterialTheme.typography.titleSmall)
+                                    Text(iss.description, style = MaterialTheme.typography.bodySmall)
+                                    if (iss.recommendedSolution.isNotBlank()) {
+                                        Text("Fix: ${iss.recommendedSolution}", style = MaterialTheme.typography.labelSmall, color = VerdictEmerald)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -376,7 +551,13 @@ fun FrameInspectorScreen(
                         MetricTile("Sharpness", "%.1f".format(frame.sharpnessScore), Modifier.weight(1f))
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MetricTile("Noise Est.", "%.2f".format(frame.noiseEstimate), Modifier.weight(1f))
+                        MetricTile("Blockiness", "%.2f".format(frame.blockinessScore), Modifier.weight(1f), accentColor = if (frame.blockinessScore > 0.35f) VerdictAmber else MaterialTheme.colorScheme.onSurface)
+                        MetricTile("Flicker Δ", "%.1f".format(frame.flickerDelta), Modifier.weight(1f), accentColor = if (frame.flickerDelta > 14f) VerdictAmber else MaterialTheme.colorScheme.onSurface)
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         MetricTile("Motion Delta", "%.2f".format(frame.motionDeltaFromPrev), Modifier.weight(1f))
+                        MetricTile("Warmth (R-B)", "%+.2f".format(frame.warmthIndex), Modifier.weight(1f))
                         MetricTile("Dimensions", "${frame.width}×${frame.height}", Modifier.weight(1f))
                     }
                 }

@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.domain.AnalysisMode
+import com.example.domain.AudioAnalysisResult
 import com.example.domain.CategoryScore
 import com.example.domain.CriticalQualityGate
 import com.example.domain.QualityCategory
@@ -9,6 +11,7 @@ import com.example.domain.WeightedScoringEngine
 import com.example.domain.formatBytes
 import com.example.domain.formatTimecode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -126,5 +129,40 @@ class WeightedScoringEngineTest {
         assertEquals("2.0 KB", formatBytes(2048L))
         assertEquals("1.50 MB", formatBytes((1.5 * 1024 * 1024).toLong()))
         assertEquals("2.00 GB", formatBytes(2L * 1024L * 1024L * 1024L))
+    }
+
+    @Test
+    fun `full frame analysis mode is configured with bounded gemini submission`() {
+        assertEquals("Full Frame Analysis", AnalysisMode.FULL_FRAME.title)
+        assertEquals(16, AnalysisMode.FULL_FRAME.maxGeminiFrames)
+    }
+
+    @Test
+    fun `silent video audio exclusion does not penalize weighted score`() {
+        val silentScores = listOf(
+            CategoryScore("photorealism", "Photorealism", 9.6, 50.0, true, "High", "Sharp"),
+            CategoryScore("audio", "Audio & Dialogue", 0.0, 50.0, false, "N/A", "Intentionally silent")
+        )
+        val result = WeightedScoringEngine.calculateWeightedScore(
+            silentScores,
+            mapOf("photorealism" to 50.0, "audio" to 50.0)
+        )
+        assertEquals(9.6, result, 0.001)
+    }
+
+    @Test
+    fun `audio analysis defaults keep lip sync unverified`() {
+        val audio = AudioAnalysisResult(
+            hasAudio = true,
+            durationMs = 10_000L,
+            peakDbfs = -3.0,
+            rmsDbfs = -18.0,
+            clippingPct = 0.0,
+            silenceSegments = emptyList(),
+            waveformBars = listOf(0.2f, 0.5f, 0.3f),
+            measurementNote = "Clean level"
+        )
+        assertFalse(audio.lipSyncVerified)
+        assertFalse(audio.isIntentionallySilent)
     }
 }

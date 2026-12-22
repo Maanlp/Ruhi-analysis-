@@ -4,22 +4,32 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import com.example.domain.AudioAnalysisResult
 import com.example.domain.AudioSegment
 import com.example.domain.ExtractedFrame
+import com.example.domain.FrameDefectMarker
+import com.example.domain.LocalTemporalSummary
 import com.example.domain.SamplingOption
+import com.example.domain.TemporalFrameSample
 import com.example.domain.VideoTechnicalMetadata
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteOrder
@@ -31,7 +41,9 @@ import kotlin.math.sqrt
 
 data class FrameExtractionResult(
     val frames: List<ExtractedFrame>,
-    val updatedMetadata: VideoTechnicalMetadata
+    val updatedMetadata: VideoTechnicalMetadata,
+    val temporalSummary: LocalTemporalSummary? = null,
+    val defectMarkers: List<FrameDefectMarker> = emptyList()
 )
 
 class VideoInspectionEngine(private val context: Context) {
@@ -288,6 +300,426 @@ class VideoInspectionEngine(private val context: Context) {
             )
         }
 
+    /**
+     * Genuine sequential frame decoding using Android MediaExtractor + MediaCodec in byte-buffer/Image mode.
+     * In [inspectAllFrames] = true (Full Frame Analysis), EVERY successfully decoded frame is measured locally
+     * on a compact 64x64 YUV grid (constant memory, no full-res Bitmap retention), while only a bounded set
+     * of representative and anomaly frames are saved as JPEG thumbnails for the Frame Inspector & Gemini.
+     *
+     * Falls back cleanly to [extractFramesAndInspectCV] if the device decoder cannot expose CPU-readable
+     * YUV_420_888 images, recording the limitation explicitly.
+     */
+    suspend fun decodeAndInspectFramesSequentially(
+        uri: Uri,
+        metadata: VideoTechnicalMetadata,
+        projectId: String,
+        samplingOption: SamplingOption,
+        inspectAllFrames: Boolean,
+        maxSavedThumbnails: Int = 36,
+        onProgress: (decoded: Int, estimatedTotal: Int, savedThumbnails: Int) -> Unit = { _, _, _ -> }
+    ): FrameExtractionResult = withContext(Dispatchers.IO) {
+        val startElapsed = SystemClock.elapsedRealtime()
+        val outDir = File(context.cacheDir, "frames/$projectId").apply {
+            if (exists()) deleteRecursively()
+            mkdirs()
+        }
+        val estimatedTotal = (metadata.estimatedFrameCount ?: 0).coerceAtLeast(1)
+        val durationMs = metadata.durationMs.coerceAtLeast(100L)
+        val minInspectGapMs = if (inspectAllFrames) 0L else (1000f / samplingOption.fps).toLong().coerceAtLeast(100L)
+        val saveStepMs = (durationMs / maxSavedThumbnails.coerceAtLeast(4)).coerceAtLeast(250L)
+
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        val samples = mutableListOf<TemporalFrameSample>()
+        val savedFrames = mutableListOf<ExtractedFrame>()
+        var decodedCount = 0
+        var skippedCount = 0
+        var decoderLabel = "MediaCodec (YUV)"
+        var fellBackToRetriever = false
+        var fallbackReason: String? = null
+
+        try {
+            extractor.setDataSource(context, uri, null)
+            var videoTrackIdx = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("video/")) {
+                    videoTrackIdx = i
+                    format = fmt
+                    break
+                }
+            }
+            if (videoTrackIdx < 0 || format == null) {
+                throw IllegalStateException("No decodable video track found.")
+            }
+
+            extractor.selectTrack(videoTrackIdx)
+            val mime = format.getString(MediaFormat.KEY_MIME)!!
+            // Request CPU-readable flexible YUV420 output so getOutputImage() works without EGL surface
+            format.setInteger(
+                MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+            )
+
+            codec = MediaCodec.createDecoderByType(mime)
+            decoderLabel = codec.name
+            codec.configure(format, null, null, 0)
+            codec.start()
+
+            val bufferInfo = MediaCodec.BufferInfo()
+            var sawInputEOS = false
+            var sawOutputEOS = false
+            var prevGray: IntArray? = null
+            var prevDeltaLuma: Float? = null
+            var prevMeanLuma: Float? = null
+            var lastInspectedPtsMs = -10_000L
+            var lastSavedPtsMs = -10_000L
+            var stallTicks = 0
+            val maxStallTicks = 250
+            // Hard safety ceiling for ultra-long clips to avoid runaway mobile runtime
+            val maxDecodedSafetyCap = if (inspectAllFrames) 3600 else 1800
+
+            while (!sawOutputEOS && decodedCount < maxDecodedSafetyCap && stallTicks < maxStallTicks) {
+                coroutineContext.ensureActive()
+                var madeProgress = false
+
+                if (!sawInputEOS) {
+                    val inIdx = codec.dequeueInputBuffer(8_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                sawInputEOS = true
+                            } else {
+                                val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, extractor.sampleFlags)
+                                extractor.advance()
+                            }
+                            madeProgress = true
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0, 0)
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 8_000L)
+                if (outIdx >= 0) {
+                    madeProgress = true
+                    val isEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                    val ptsMs = (bufferInfo.presentationTimeUs / 1000L).coerceAtLeast(0L)
+
+                    if (bufferInfo.size > 0) {
+                        val currentDecodedIdx = decodedCount++
+                        val shouldInspect = inspectAllFrames ||
+                            currentDecodedIdx == 0 ||
+                            (ptsMs - lastInspectedPtsMs) >= minInspectGapMs
+
+                        if (shouldInspect) {
+                            var image: android.media.Image? = null
+                            try {
+                                image = codec.getOutputImage(outIdx)
+                                val rgbGrid = image?.let { FrameMetricsAnalyzer.extractRgbGridFromYuvImage(it) }
+                                if (image != null && rgbGrid != null) {
+                                    val metrics = FrameMetricsAnalyzer.analyzeRgbGrid(
+                                        rgbPixels = rgbGrid,
+                                        width = FrameMetricsAnalyzer.GRID_SIZE,
+                                        height = FrameMetricsAnalyzer.GRID_SIZE,
+                                        prevGray = prevGray,
+                                        prevDeltaLuma = prevDeltaLuma,
+                                        prevMeanLuma = prevMeanLuma,
+                                        frameIndex = samples.size
+                                    )
+                                    val curDeltaLuma = prevMeanLuma?.let { metrics.luminanceMean - it }
+                                    prevGray = metrics.grayGrid
+                                    prevDeltaLuma = curDeltaLuma
+                                    prevMeanLuma = metrics.luminanceMean
+                                    lastInspectedPtsMs = ptsMs
+
+                                    samples.add(
+                                        TemporalFrameSample(
+                                            decodedIndex = currentDecodedIdx,
+                                            timestampMs = ptsMs,
+                                            luminanceMean = metrics.luminanceMean,
+                                            contrastStdDev = metrics.contrastStdDev,
+                                            saturationMean = metrics.saturationMean,
+                                            highlightClipPct = metrics.highlightClipPct,
+                                            shadowCrushPct = metrics.shadowCrushPct,
+                                            sharpnessScore = metrics.sharpnessScore,
+                                            noiseEstimate = metrics.noiseEstimate,
+                                            blockinessScore = metrics.blockinessScore,
+                                            warmthIndex = metrics.warmthIndex,
+                                            motionDeltaFromPrev = metrics.motionDelta,
+                                            flickerDelta = metrics.flickerDelta,
+                                            isBlackFrame = metrics.isBlackFrame,
+                                            isDuplicateFrame = metrics.isDuplicateFrame,
+                                            isFrozenFrame = metrics.isFrozenFrame,
+                                            isSceneChange = metrics.isSceneChange,
+                                            isBlurryFrame = metrics.isBlurryFrame,
+                                            isExposureJump = metrics.isExposureJump
+                                        )
+                                    )
+
+                                    val isAnomaly = metrics.isBlackFrame ||
+                                        metrics.isSceneChange ||
+                                        metrics.isFlickerSpike ||
+                                        metrics.isExposureJump
+                                    val shouldSave = savedFrames.size < maxSavedThumbnails && (
+                                        savedFrames.isEmpty() ||
+                                            (ptsMs - lastSavedPtsMs) >= saveStepMs ||
+                                            (isAnomaly && (ptsMs - lastSavedPtsMs) >= 180L)
+                                        )
+                                    if (shouldSave) {
+                                        val saved = saveYuvImageThumbnail(
+                                            image = image,
+                                            outDir = outDir,
+                                            saveIndex = savedFrames.size,
+                                            timestampMs = ptsMs,
+                                            rotationDegrees = metadata.rotationDegrees,
+                                            maxLongSide = 720
+                                        )
+                                        if (saved != null) {
+                                            lastSavedPtsMs = ptsMs
+                                            savedFrames.add(
+                                                ExtractedFrame(
+                                                    index = savedFrames.size,
+                                                    timestampMs = ptsMs,
+                                                    filePath = saved.first.absolutePath,
+                                                    width = saved.second,
+                                                    height = saved.third,
+                                                    luminanceMean = metrics.luminanceMean,
+                                                    contrastStdDev = metrics.contrastStdDev,
+                                                    saturationMean = metrics.saturationMean,
+                                                    highlightClipPct = metrics.highlightClipPct,
+                                                    shadowCrushPct = metrics.shadowCrushPct,
+                                                    sharpnessScore = metrics.sharpnessScore,
+                                                    motionDeltaFromPrev = metrics.motionDelta,
+                                                    isBlackFrame = metrics.isBlackFrame,
+                                                    isFrozenFrame = metrics.isFrozenFrame,
+                                                    isDuplicateFrame = metrics.isDuplicateFrame,
+                                                    isSceneChange = metrics.isSceneChange,
+                                                    noiseEstimate = metrics.noiseEstimate,
+                                                    blockinessScore = metrics.blockinessScore,
+                                                    warmthIndex = metrics.warmthIndex,
+                                                    flickerDelta = metrics.flickerDelta,
+                                                    isBlurryFrame = metrics.isBlurryFrame,
+                                                    isExposureJump = metrics.isExposureJump,
+                                                    decodedFrameIndex = currentDecodedIdx
+                                                )
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    skippedCount++
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                skippedCount++
+                            } finally {
+                                runCatching { image?.close() }
+                            }
+                        } else {
+                            skippedCount++
+                        }
+
+                        if (currentDecodedIdx == 0 || currentDecodedIdx % 10 == 0 || isEos) {
+                            onProgress(decodedCount, estimatedTotal, savedFrames.size)
+                        }
+                    }
+
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if (isEos) sawOutputEOS = true
+                } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && sawInputEOS) {
+                    stallTicks += 5
+                }
+                stallTicks = if (madeProgress) 0 else stallTicks + 1
+            }
+
+            if (samples.isEmpty()) {
+                fellBackToRetriever = true
+                fallbackReason = "MediaCodec ($decoderLabel) did not yield CPU-readable YUV images; fell back to MediaMetadataRetriever."
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            fellBackToRetriever = true
+            fallbackReason = "MediaCodec sequential decode unavailable (${e.localizedMessage ?: "codec error"}); fell back to MediaMetadataRetriever."
+        } finally {
+            runCatching { codec?.stop(); codec?.release() }
+            runCatching { extractor.release() }
+        }
+
+        if (fellBackToRetriever) {
+            val fallback = extractFramesAndInspectCV(
+                uri = uri,
+                metadata = metadata,
+                projectId = projectId,
+                samplingOption = if (inspectAllFrames) SamplingOption.FPS_5 else samplingOption,
+                maxExtractedFrames = maxSavedThumbnails,
+                onProgress = { done, total -> onProgress(done, total, done) }
+            )
+            val fbSamples = fallback.frames.map { f ->
+                TemporalFrameSample(
+                    decodedIndex = f.decodedFrameIndex,
+                    timestampMs = f.timestampMs,
+                    luminanceMean = f.luminanceMean,
+                    contrastStdDev = f.contrastStdDev,
+                    saturationMean = f.saturationMean,
+                    highlightClipPct = f.highlightClipPct,
+                    shadowCrushPct = f.shadowCrushPct,
+                    sharpnessScore = f.sharpnessScore,
+                    noiseEstimate = f.noiseEstimate,
+                    blockinessScore = f.blockinessScore,
+                    warmthIndex = f.warmthIndex,
+                    motionDeltaFromPrev = f.motionDeltaFromPrev,
+                    flickerDelta = f.flickerDelta,
+                    isBlackFrame = f.isBlackFrame,
+                    isDuplicateFrame = f.isDuplicateFrame,
+                    isFrozenFrame = f.isFrozenFrame,
+                    isSceneChange = f.isSceneChange,
+                    isBlurryFrame = f.isBlurryFrame,
+                    isExposureJump = f.isExposureJump
+                )
+            }
+            val elapsedMs = (SystemClock.elapsedRealtime() - startElapsed).coerceAtLeast(1L)
+            val (summary, markers) = FrameMetricsAnalyzer.buildTemporalSummary(
+                samples = fbSamples,
+                decodedFrameCount = fbSamples.size,
+                skippedFrameCount = (estimatedTotal - fbSamples.size).coerceAtLeast(0),
+                processingTimeMs = elapsedMs,
+                decoderName = "MediaMetadataRetriever (fallback)",
+                usedSequentialMediaCodec = false,
+                extraLimitations = listOfNotNull(fallbackReason)
+            )
+            return@withContext fallback.copy(temporalSummary = summary, defectMarkers = markers)
+        }
+
+        val elapsedMs = (SystemClock.elapsedRealtime() - startElapsed).coerceAtLeast(1L)
+        val extraLimits = buildList {
+            if (inspectAllFrames && decodedCount >= 3600) {
+                add("Reached 3,600-frame mobile safety cap for sequential Full Frame decoding.")
+            }
+            if (!inspectAllFrames) {
+                add("Local sequential decode sampled frames at ${samplingOption.label}; switch to Full Frame Analysis to inspect every decoded frame.")
+            }
+        }
+        val (summary, markers) = FrameMetricsAnalyzer.buildTemporalSummary(
+            samples = samples,
+            decodedFrameCount = decodedCount,
+            skippedFrameCount = skippedCount,
+            processingTimeMs = elapsedMs,
+            decoderName = decoderLabel,
+            usedSequentialMediaCodec = true,
+            extraLimitations = extraLimits
+        )
+        val updatedMeta = metadata.copy(
+            measuredBlackFrames = summary.blackFrameTimestampsMs.size,
+            measuredFrozenFrames = summary.frozenSegmentsCount,
+            measuredDuplicateFrames = summary.duplicateFramesCount,
+            measuredSceneChanges = summary.sceneCutTimestampsMs.size
+        )
+        onProgress(decodedCount, maxOf(decodedCount, estimatedTotal), savedFrames.size)
+        FrameExtractionResult(
+            frames = savedFrames,
+            updatedMetadata = updatedMeta,
+            temporalSummary = summary,
+            defectMarkers = markers
+        )
+    }
+
+    /**
+     * Extracts a single full-resolution source frame at [timestampMs] for saving/sharing from Frame Inspector.
+     */
+    suspend fun extractSingleHighResFrame(
+        uri: Uri,
+        timestampMs: Long,
+        projectId: String
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val retriever = MediaMetadataRetriever()
+        var outFile: File? = null
+        try {
+            val outDir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val safeProj = projectId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(12).ifBlank { "frame" }
+            val file = File(outDir, "ruhi_noir_${safeProj}_${timestampMs}ms.jpg")
+            outFile = file
+
+            retriever.setDataSource(context, uri)
+            val bmp = retriever.getFrameAtTime(timestampMs.coerceAtLeast(0L) * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                ?: retriever.getFrameAtTime(timestampMs.coerceAtLeast(0L) * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: throw IllegalStateException("Could not decode frame at ${timestampMs}ms.")
+            try {
+                FileOutputStream(file).use { fos ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 95, fos)
+                }
+            } finally {
+                bmp.recycle()
+            }
+            if (!file.exists() || file.length() <= 0L) {
+                throw IllegalStateException("Extracted frame file is empty.")
+            }
+            Result.success(file)
+        } catch (e: CancellationException) {
+            outFile?.delete()
+            throw e
+        } catch (e: Exception) {
+            outFile?.delete()
+            Result.failure(e)
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun saveYuvImageThumbnail(
+        image: android.media.Image,
+        outDir: File,
+        saveIndex: Int,
+        timestampMs: Long,
+        rotationDegrees: Int,
+        maxLongSide: Int
+    ): Triple<File, Int, Int>? {
+        val nv21 = FrameMetricsAnalyzer.yuv420ImageToNv21(image) ?: return null
+        val crop = image.cropRect
+        val rawW = crop.width()
+        val rawH = crop.height()
+        if (rawW <= 0 || rawH <= 0) return null
+
+        val jpegStream = ByteArrayOutputStream()
+        val yuv = YuvImage(nv21, ImageFormat.NV21, rawW, rawH, null)
+        if (!yuv.compressToJpeg(Rect(0, 0, rawW, rawH), 86, jpegStream)) return null
+        val jpegBytes = jpegStream.toByteArray()
+
+        val sampleSize = run {
+            var s = 1
+            val longest = maxOf(rawW, rawH)
+            while ((longest / s) > maxLongSide * 2) s *= 2
+            s
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts) ?: return null
+        val rotated = if (rotationDegrees % 360 != 0) {
+            val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+            val rBmp = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rBmp !== decoded) decoded.recycle()
+            rBmp
+        } else decoded
+        val scaled = scaleBitmapMaxSide(rotated, maxLongSide)
+        if (scaled !== rotated) rotated.recycle()
+
+        val file = File(outDir, "frame_%03d_%d.jpg".format(saveIndex, timestampMs))
+        return try {
+            FileOutputStream(file).use { fos ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+            }
+            Triple(file, scaled.width, scaled.height)
+        } finally {
+            scaled.recycle()
+        }
+    }
+
     suspend fun extractFramesAndInspectCV(
         uri: Uri,
         metadata: VideoTechnicalMetadata,
@@ -317,6 +749,8 @@ class VideoInspectionEngine(private val context: Context) {
         val retriever = MediaMetadataRetriever()
         val extracted = mutableListOf<ExtractedFrame>()
         var prevSampledGray: IntArray? = null
+        var prevDeltaLuma: Float? = null
+        var prevMeanLuma: Float? = null
         var blackCount = 0
         var frozenCount = 0
         var duplicateCount = 0
@@ -350,21 +784,26 @@ class VideoInspectionEngine(private val context: Context) {
                         ?: retriever.getFrameAtTime(tsMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
                 } ?: return@forEachIndexed
 
-                // Measure CV stats on a small fast analysis copy (64x64 grid)
-                val cvMetrics = analyzeBitmapMetrics(rawBmp, prevSampledGray)
+                val grid = FrameMetricsAnalyzer.extractRgbGridFromBitmap(rawBmp)
+                val cvMetrics = FrameMetricsAnalyzer.analyzeRgbGrid(
+                    rgbPixels = grid,
+                    width = FrameMetricsAnalyzer.GRID_SIZE,
+                    height = FrameMetricsAnalyzer.GRID_SIZE,
+                    prevGray = prevSampledGray,
+                    prevDeltaLuma = prevDeltaLuma,
+                    prevMeanLuma = prevMeanLuma,
+                    frameIndex = idx
+                )
+                val curDeltaLuma = prevMeanLuma?.let { cvMetrics.luminanceMean - it }
                 prevSampledGray = cvMetrics.grayGrid
+                prevDeltaLuma = curDeltaLuma
+                prevMeanLuma = cvMetrics.luminanceMean
 
-                val isBlack = cvMetrics.luminanceMean < 14f && cvMetrics.contrastStdDev < 8f
-                val isDup = idx > 0 && cvMetrics.motionDelta < 1.8f
-                val isFrozen = idx > 0 && cvMetrics.motionDelta < 4.0f && !isBlack
-                val isScene = idx > 0 && cvMetrics.motionDelta > 34f
+                if (cvMetrics.isBlackFrame) blackCount++
+                if (cvMetrics.isDuplicateFrame) duplicateCount++
+                if (cvMetrics.isFrozenFrame) frozenCount++
+                if (cvMetrics.isSceneChange) sceneChangeCount++
 
-                if (isBlack) blackCount++
-                if (isDup) duplicateCount++
-                if (isFrozen) frozenCount++
-                if (isScene) sceneChangeCount++
-
-                // Save crisp thumbnail (max 720px longest side) for inspector + Gemini
                 val saveBmp = scaleBitmapMaxSide(rawBmp, 720)
                 val file = File(outDir, "frame_%03d_%d.jpg".format(idx, tsMs))
                 FileOutputStream(file).use { fos ->
@@ -389,10 +828,17 @@ class VideoInspectionEngine(private val context: Context) {
                         shadowCrushPct = cvMetrics.shadowCrushPct,
                         sharpnessScore = cvMetrics.sharpnessScore,
                         motionDeltaFromPrev = cvMetrics.motionDelta,
-                        isBlackFrame = isBlack,
-                        isFrozenFrame = isFrozen,
-                        isDuplicateFrame = isDup,
-                        isSceneChange = isScene
+                        isBlackFrame = cvMetrics.isBlackFrame,
+                        isFrozenFrame = cvMetrics.isFrozenFrame,
+                        isDuplicateFrame = cvMetrics.isDuplicateFrame,
+                        isSceneChange = cvMetrics.isSceneChange,
+                        noiseEstimate = cvMetrics.noiseEstimate,
+                        blockinessScore = cvMetrics.blockinessScore,
+                        warmthIndex = cvMetrics.warmthIndex,
+                        flickerDelta = cvMetrics.flickerDelta,
+                        isBlurryFrame = cvMetrics.isBlurryFrame,
+                        isExposureJump = cvMetrics.isExposureJump,
+                        decodedFrameIndex = idx
                     )
                 )
                 onProgress(idx + 1, uniqueTimestamps.size)
@@ -435,7 +881,11 @@ class VideoInspectionEngine(private val context: Context) {
                     clippingPct = null,
                     silenceSegments = emptyList(),
                     waveformBars = emptyList(),
-                    measurementNote = "No audio track detected in container."
+                    measurementNote = "No audio track detected in container — treated as intentionally silent (no score penalty).",
+                    speechClarityNote = "Silent video (no audio track).",
+                    lipSyncVerified = false,
+                    lipSyncNote = "N/A — no audio track present.",
+                    isIntentionallySilent = true
                 )
             }
             val effectiveDurationMs = if (durationMs > 0L) durationMs else readMediaDurationMs(uri)
@@ -484,6 +934,9 @@ class VideoInspectionEngine(private val context: Context) {
                 val barBuckets = 48
                 val bucketPeak = FloatArray(barBuckets)
                 val silenceSegments = mutableListOf<AudioSegment>()
+                val chunkDbs = mutableListOf<Double>()
+                val abruptTransitions = mutableListOf<Long>()
+                var prevChunkDb: Double? = null
                 var silenceStartMs: Long? = null
                 val maxDecodeMs = minOf(effectiveDurationMs.coerceAtLeast(1000L), 60_000L)
                 var processedEndUs = 0L
@@ -544,7 +997,17 @@ class VideoInspectionEngine(private val context: Context) {
                             if (chunkPeakNorm > bucketPeak[bucket]) bucketPeak[bucket] = chunkPeakNorm
 
                             if (chunkCount > 0) {
-                                val chunkRms = sqrt(chunkSumSq / chunkCount)
+                                val chunkRms = sqrt(chunkSumSq / chunkCount).coerceAtLeast(0.00001)
+                                val chunkDb = 20.0 * log10(chunkRms)
+                                if (chunkDbs.size < 2000) chunkDbs.add(chunkDb)
+                                val prev = prevChunkDb
+                                if (prev != null && abs(chunkDb - prev) > 18.0 && abruptTransitions.size < 16) {
+                                    if (abruptTransitions.isEmpty() || (tsMs - abruptTransitions.last()) > 350L) {
+                                        abruptTransitions.add(tsMs)
+                                    }
+                                }
+                                prevChunkDb = chunkDb
+
                                 if (chunkRms < 0.008) {
                                     if (silenceStartMs == null) silenceStartMs = tsMs
                                 } else {
@@ -594,6 +1057,21 @@ class VideoInspectionEngine(private val context: Context) {
                 val rmsDb = ((20.0 * log10(rmsNorm)) * 10.0).roundToInt() / 10.0
                 val clipPct = (((clippedSamples.toDouble() / totalSamples) * 100.0) * 100.0).roundToInt() / 100.0
 
+                val noiseFloorDb = if (chunkDbs.size >= 5) {
+                    val sorted = chunkDbs.sorted()
+                    val idx10 = (sorted.size * 0.10).toInt().coerceIn(0, sorted.lastIndex)
+                    (sorted[idx10] * 10.0).roundToInt() / 10.0
+                } else null
+                val snrEstDb = noiseFloorDb?.let { ((rmsDb - it).coerceAtLeast(0.0) * 10.0).roundToInt() / 10.0 }
+                val isSilentTrack = maxAbs < 120
+
+                val clarityNote = when {
+                    isSilentTrack -> "Near-zero signal energy — treated as intentionally silent (no penalty)."
+                    clipPct > 0.5 -> "Audible clipping detected (${clipPct}% samples near 0 dBFS); apply limiter/gain reduction."
+                    snrEstDb != null && snrEstDb < 10.0 -> "Elevated background noise floor (${noiseFloorDb} dBFS, est. SNR ${snrEstDb} dB); voice isolation recommended."
+                    else -> "Clean dynamic range measured; speech intelligibility depends on dialogue mix (verify by listening)."
+                }
+
                 AudioAnalysisResult(
                     hasAudio = true,
                     durationMs = effectiveDurationMs,
@@ -606,7 +1084,15 @@ class VideoInspectionEngine(private val context: Context) {
                         "Measured first 60s PCM audio via Android MediaCodec."
                     } else {
                         "Measured full PCM audio track via Android MediaCodec."
-                    }
+                    },
+                    noiseFloorDbfs = noiseFloorDb,
+                    snrEstimateDb = snrEstDb,
+                    abruptTransitionCount = abruptTransitions.size,
+                    abruptTransitionTimestampsMs = abruptTransitions,
+                    speechClarityNote = clarityNote,
+                    lipSyncVerified = false,
+                    lipSyncNote = "Unverified — dedicated audiovisual lip-sync alignment model is not bundled on device.",
+                    isIntentionallySilent = isSilentTrack
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -650,83 +1136,6 @@ class VideoInspectionEngine(private val context: Context) {
         val scaled = scaleBitmapMaxSide(orig, maxSide)
         if (scaled !== orig) orig.recycle()
         return scaled
-    }
-
-    private data class CvMetrics(
-        val luminanceMean: Float,
-        val contrastStdDev: Float,
-        val saturationMean: Float,
-        val highlightClipPct: Float,
-        val shadowCrushPct: Float,
-        val sharpnessScore: Float,
-        val motionDelta: Float,
-        val grayGrid: IntArray
-    )
-
-    private fun analyzeBitmapMetrics(src: Bitmap, prevGray: IntArray?): CvMetrics {
-        val gridW = 64
-        val gridH = 64
-        val small = Bitmap.createScaledBitmap(src, gridW, gridH, true)
-        val pixels = IntArray(gridW * gridH)
-        small.getPixels(pixels, 0, gridW, 0, 0, gridW, gridH)
-        small.recycle()
-
-        val gray = IntArray(pixels.size)
-        var sumLuma = 0.0
-        var sumSat = 0.0
-        var highlightClip = 0
-        var shadowCrush = 0
-        var deltaSum = 0.0
-        val hsv = FloatArray(3)
-
-        for (i in pixels.indices) {
-            val c = pixels[i]
-            val r = Color.red(c)
-            val g = Color.green(c)
-            val b = Color.blue(c)
-            val luma = (0.299 * r + 0.587 * g + 0.114 * b).toInt().coerceIn(0, 255)
-            gray[i] = luma
-            sumLuma += luma
-            if (luma >= 248) highlightClip++
-            if (luma <= 8) shadowCrush++
-            Color.RGBToHSV(r, g, b, hsv)
-            sumSat += hsv[1]
-            if (prevGray != null && prevGray.size == gray.size) {
-                deltaSum += abs(luma - prevGray[i])
-            }
-        }
-
-        val count = pixels.size.toDouble()
-        val meanLuma = sumLuma / count
-        var varSum = 0.0
-        for (v in gray) {
-            val d = v - meanLuma
-            varSum += d * d
-        }
-        val stdDev = sqrt(varSum / count)
-
-        // Sobel/Laplacian energy proxy for sharpness
-        var edgeSum = 0.0
-        for (y in 1 until gridH - 1) {
-            for (x in 1 until gridW - 1) {
-                val c = gray[y * gridW + x]
-                val lap = abs(4 * c - gray[(y - 1) * gridW + x] - gray[(y + 1) * gridW + x] - gray[y * gridW + x - 1] - gray[y * gridW + x + 1])
-                edgeSum += lap
-            }
-        }
-        val sharpness = edgeSum / ((gridW - 2) * (gridH - 2)).toDouble()
-        val motionDelta = if (prevGray != null && prevGray.size == gray.size) (deltaSum / count).toFloat() else 0f
-
-        return CvMetrics(
-            luminanceMean = meanLuma.toFloat(),
-            contrastStdDev = stdDev.toFloat(),
-            saturationMean = (sumSat / count).toFloat(),
-            highlightClipPct = ((highlightClip / count) * 100.0).toFloat(),
-            shadowCrushPct = ((shadowCrush / count) * 100.0).toFloat(),
-            sharpnessScore = sharpness.toFloat(),
-            motionDelta = motionDelta,
-            grayGrid = gray
-        )
     }
 
     private fun scaleBitmapMaxSide(src: Bitmap, maxSide: Int): Bitmap {

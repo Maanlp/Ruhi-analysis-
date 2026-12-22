@@ -19,8 +19,9 @@ enum class StudioDestination(val route: String, val label: String) {
 }
 
 enum class AnalysisMode(val title: String, val subtitle: String, val defaultFps: Float, val maxGeminiFrames: Int) {
-    QUICK("Quick Analysis", "Metadata, representative frames, hook & core quality", 1f, 6),
+    QUICK("Quick Analysis", "Metadata, sequential scan, hook & core quality", 1f, 6),
     DEEP_PRO("Deep Professional", "Comprehensive visual, motion, audio, realism & editing audit", 2f, 12),
+    FULL_FRAME("Full Frame Analysis", "Inspects EVERY decoded frame locally via MediaCodec + sampled Gemini AI", 30f, 16),
     FORENSIC("Forensic Frame", "Dense extraction, anomaly checks, crops & temporal artifacts", 5f, 16),
     INSTAGRAM_READY("Instagram Readiness", "3s hook, storytelling, pacing, loop & publish gate", 2f, 10)
 }
@@ -170,7 +171,76 @@ data class ExtractedFrame(
     val isFrozenFrame: Boolean,
     val isDuplicateFrame: Boolean,
     val isSceneChange: Boolean,
-    val submittedToGemini: Boolean = false
+    val submittedToGemini: Boolean = false,
+    val noiseEstimate: Float = 0f,
+    val blockinessScore: Float = 0f,
+    val warmthIndex: Float = 0f,
+    val flickerDelta: Float = 0f,
+    val isBlurryFrame: Boolean = false,
+    val isExposureJump: Boolean = false,
+    val decodedFrameIndex: Int = index
+)
+
+/**
+ * Lightweight per-decoded-frame record (no Bitmap reference) used for Full Frame Analysis.
+ */
+data class TemporalFrameSample(
+    val decodedIndex: Int,
+    val timestampMs: Long,
+    val luminanceMean: Float,
+    val contrastStdDev: Float,
+    val saturationMean: Float,
+    val highlightClipPct: Float,
+    val shadowCrushPct: Float,
+    val sharpnessScore: Float,
+    val noiseEstimate: Float,
+    val blockinessScore: Float,
+    val warmthIndex: Float,
+    val motionDeltaFromPrev: Float,
+    val flickerDelta: Float,
+    val isBlackFrame: Boolean,
+    val isDuplicateFrame: Boolean,
+    val isFrozenFrame: Boolean,
+    val isSceneChange: Boolean,
+    val isBlurryFrame: Boolean,
+    val isExposureJump: Boolean
+)
+
+data class FrameDefectMarker(
+    val id: String,
+    val timestampMs: Long,
+    val endMs: Long,
+    val category: String,
+    val type: String,
+    val severity: IssueSeverity,
+    val evidence: String,
+    val decodedFrameIndex: Int
+)
+
+data class LocalTemporalSummary(
+    val decodedFrameCount: Int,
+    val inspectedFrameCount: Int,
+    val skippedFrameCount: Int,
+    val processingTimeMs: Long,
+    val decoderName: String,
+    val usedSequentialMediaCodec: Boolean,
+    val blackFrameTimestampsMs: List<Long>,
+    val frozenSegmentsCount: Int,
+    val duplicateFramesCount: Int,
+    val flickerEventCount: Int,
+    val blurryFrameCount: Int,
+    val blockyFrameCount: Int,
+    val exposureShiftCount: Int,
+    val sceneCutTimestampsMs: List<Long>,
+    val avgLuminance: Float,
+    val avgContrast: Float,
+    val avgSaturation: Float,
+    val avgSharpness: Float,
+    val avgNoiseEstimate: Float,
+    val avgBlockiness: Float,
+    val avgWarmthIndex: Float,
+    val dynamicRangeProxy: Float,
+    val limitations: List<String>
 )
 
 data class AudioSegment(
@@ -187,7 +257,15 @@ data class AudioAnalysisResult(
     val clippingPct: Double?,
     val silenceSegments: List<AudioSegment>,
     val waveformBars: List<Float>,
-    val measurementNote: String
+    val measurementNote: String,
+    val noiseFloorDbfs: Double? = null,
+    val snrEstimateDb: Double? = null,
+    val abruptTransitionCount: Int = 0,
+    val abruptTransitionTimestampsMs: List<Long> = emptyList(),
+    val speechClarityNote: String = "",
+    val lipSyncVerified: Boolean = false,
+    val lipSyncNote: String = "Unverified — dedicated audiovisual lip-sync model required.",
+    val isIntentionallySilent: Boolean = false
 )
 
 data class CategoryScore(
@@ -266,7 +344,15 @@ data class InspectionCoverage(
     val extractedFrames: Int,
     val cvEvaluatedFrames: Int,
     val geminiEvaluatedFrames: Int,
-    val coveragePercentEstimated: Double?
+    val coveragePercentEstimated: Double?,
+    val skippedFrames: Int = 0,
+    val processingTimeMs: Long = 0L,
+    val decoderUsed: String = "MediaMetadataRetriever",
+    val usedSequentialMediaCodec: Boolean = false,
+    val identityModelAvailable: Boolean = false,
+    val lipSyncModelAvailable: Boolean = false,
+    val opticalFlowMethod: String = "64×64 luminance/block temporal delta (dense optical flow model not bundled)",
+    val limitations: List<String> = emptyList()
 )
 
 data class AnalysisReport(
@@ -300,7 +386,12 @@ data class AnalysisReport(
     val timelineSegments: List<TimelineSegment>,
     val songRecommendations: List<SongRecommendation>,
     val promptBundle: GenerationPromptBundle?,
-    val apiUsageNote: String
+    val apiUsageNote: String,
+    val temporalSummary: LocalTemporalSummary? = null,
+    val defectMarkers: List<FrameDefectMarker> = emptyList(),
+    val prioritizedEditPlan: List<String> = emptyList(),
+    val identityVerificationStatus: String = "Visual comparison via Gemini only — no on-device face-embedding model bundled; no fabricated similarity %.",
+    val lipSyncVerificationStatus: String = "Unverified — dedicated audiovisual lip-sync model required."
 )
 
 data class EditPlan(
@@ -454,9 +545,24 @@ object WeightedScoringEngine {
             put("extractedFrames", report.coverage.extractedFrames)
             put("cvEvaluatedFrames", report.coverage.cvEvaluatedFrames)
             put("geminiEvaluatedFrames", report.coverage.geminiEvaluatedFrames)
+            put("skippedFrames", report.coverage.skippedFrames)
+            put("processingTimeMs", report.coverage.processingTimeMs)
+            put("decoderUsed", report.coverage.decoderUsed)
+            put("usedSequentialMediaCodec", report.coverage.usedSequentialMediaCodec)
             put("coveragePercentEstimated", report.coverage.coveragePercentEstimated ?: JSONObject.NULL)
+            put("identityModelAvailable", report.coverage.identityModelAvailable)
+            put("lipSyncModelAvailable", report.coverage.lipSyncModelAvailable)
+            put("opticalFlowMethod", report.coverage.opticalFlowMethod)
         }
         root.put("inspectionCoverage", cov)
+        root.put("identityVerificationStatus", report.identityVerificationStatus)
+        root.put("lipSyncVerificationStatus", report.lipSyncVerificationStatus)
+
+        if (report.prioritizedEditPlan.isNotEmpty()) {
+            val planArr = JSONArray()
+            report.prioritizedEditPlan.forEach { planArr.put(it) }
+            root.put("prioritizedEditPlan", planArr)
+        }
 
         val scoresArr = JSONArray()
         report.categoryScores.forEach {

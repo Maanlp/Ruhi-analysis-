@@ -435,8 +435,10 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
 
                                 StudioDestination.FRAMES -> FrameInspectorScreen(
                                     uiState = uiState,
+                                    references = references,
                                     onSelectFrame = viewModel::selectFrame,
                                     onSetCompareFrame = viewModel::setCompareFrame,
+                                    onExtractFrame = viewModel::extractAndShareFrame,
                                     onNavigate = viewModel::navigate
                                 )
 

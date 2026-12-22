@@ -25,7 +25,9 @@ import com.example.domain.AudioAnalysisResult
 import com.example.domain.EditPlan
 import com.example.domain.ExportResult
 import com.example.domain.ExtractedFrame
+import com.example.domain.FrameDefectMarker
 import com.example.domain.InstagramInsightInput
+import com.example.domain.LocalTemporalSummary
 import com.example.domain.ProcessingPreset
 import com.example.domain.ReferenceCategory
 import com.example.domain.ReportLanguage
@@ -81,6 +83,8 @@ data class StudioUiState(
     val pipeline: PipelineProgress = PipelineProgress(),
     val currentMetadata: VideoTechnicalMetadata? = null,
     val extractedFrames: List<ExtractedFrame> = emptyList(),
+    val temporalSummary: LocalTemporalSummary? = null,
+    val defectMarkers: List<FrameDefectMarker> = emptyList(),
     val audioAnalysis: AudioAnalysisResult? = null,
     val customAudioAnalysis: AudioAnalysisResult? = null,
     val customAudioName: String? = null,
@@ -161,6 +165,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val defaultSampling = when (mode) {
                 AnalysisMode.QUICK -> SamplingOption.FPS_1
                 AnalysisMode.DEEP_PRO -> SamplingOption.FPS_2
+                AnalysisMode.FULL_FRAME -> SamplingOption.ADAPTIVE
                 AnalysisMode.FORENSIC -> SamplingOption.FPS_5
                 AnalysisMode.INSTAGRAM_READY -> SamplingOption.FPS_2
             }
@@ -204,6 +209,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         selectedVideoSize = size,
                         currentMetadata = meta,
                         extractedFrames = emptyList(),
+                        temporalSummary = null,
+                        defectMarkers = emptyList(),
                         audioAnalysis = null,
                         activeReport = null,
                         latestExport = null,
@@ -234,6 +241,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 selectedVideoSize = 0L,
                 currentMetadata = null,
                 extractedFrames = emptyList(),
+                temporalSummary = null,
+                defectMarkers = emptyList(),
                 audioAnalysis = null,
                 activeReport = null,
                 latestExport = null,
@@ -287,33 +296,50 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 completed.add(AnalysisStage.METADATA)
                 _uiState.update { it.copy(currentMetadata = initialMeta) }
 
-                // Stage 3 & 4: Frame extraction + CV anomalies
-                setStage(AnalysisStage.EXTRACTING_FRAMES, "Decoding frames at ${st.samplingOption.label}...")
-                val maxExtract = when (st.processingPreset) {
+                // Stage 3 & 4: Sequential MediaCodec frame decoding + local CV/temporal anomalies
+                val isFullFrame = st.analysisMode == AnalysisMode.FULL_FRAME
+                setStage(
+                    AnalysisStage.EXTRACTING_FRAMES,
+                    if (isFullFrame) "Decoding EVERY frame sequentially via MediaCodec..." else "Decoding sequentially at ${st.samplingOption.label}..."
+                )
+                val maxSavedThumbs = when (st.processingPreset) {
                     ProcessingPreset.ECONOMY -> 12
                     ProcessingPreset.BALANCED -> 24
-                    ProcessingPreset.EXPERT -> 36
+                    ProcessingPreset.EXPERT -> if (isFullFrame) 48 else 36
                 }
-                val extraction = inspector.extractFramesAndInspectCV(
+                val extraction = inspector.decodeAndInspectFramesSequentially(
                     uri = uri,
                     metadata = initialMeta,
                     projectId = projectId,
                     samplingOption = st.samplingOption,
-                    maxExtractedFrames = maxExtract,
-                    onProgress = { done, total ->
+                    inspectAllFrames = isFullFrame,
+                    maxSavedThumbnails = maxSavedThumbs,
+                    onProgress = { decoded, estTotal, saved ->
                         _uiState.update { cur ->
                             cur.copy(
                                 pipeline = cur.pipeline.copy(
-                                    framesProcessed = done,
-                                    framesTotal = total,
-                                    statusDetail = "Extracted $done / $total source frames"
+                                    framesProcessed = decoded,
+                                    framesTotal = estTotal,
+                                    statusDetail = if (isFullFrame) {
+                                        "Decoded & inspected $decoded / ~$estTotal frames ($saved thumbnails saved)"
+                                    } else {
+                                        "Scanned $decoded / ~$estTotal frames ($saved thumbnails saved)"
+                                    }
                                 )
                             )
                         }
                     }
                 )
                 completed.add(AnalysisStage.EXTRACTING_FRAMES)
-                setStage(AnalysisStage.DETECTING_SCENES, "Scanned ${extraction.frames.size} frames for cuts, black & frozen segments")
+                val tempSum = extraction.temporalSummary
+                setStage(
+                    AnalysisStage.DETECTING_SCENES,
+                    if (tempSum != null) {
+                        "Inspected ${tempSum.inspectedFrameCount} frames locally (${tempSum.skippedFrameCount} skipped) • ${extraction.defectMarkers.size} local marker(s)"
+                    } else {
+                        "Scanned ${extraction.frames.size} frames for cuts, black & frozen segments"
+                    }
+                )
                 completed.add(AnalysisStage.DETECTING_SCENES)
 
                 val metaWithCv = extraction.updatedMetadata
@@ -321,6 +347,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         currentMetadata = metaWithCv,
                         extractedFrames = extraction.frames,
+                        temporalSummary = tempSum,
+                        defectMarkers = extraction.defectMarkers,
                         selectedFrameIndex = 0
                     )
                 }
@@ -373,6 +401,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         affiliateMode = st.affiliateMode,
                         customWeights = currentSettings.customWeights,
                         minAcceptableScore = currentSettings.minAcceptableScore,
+                        temporalSummary = tempSum,
+                        defectMarkers = extraction.defectMarkers,
                         onStatus = { msg ->
                             _uiState.update { cur ->
                                 cur.copy(pipeline = cur.pipeline.copy(statusDetail = msg))
@@ -561,6 +591,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         affiliateMode = st.affiliateMode,
                         customWeights = currentSettings.customWeights,
                         minAcceptableScore = currentSettings.minAcceptableScore,
+                        temporalSummary = st.temporalSummary,
+                        defectMarkers = st.defectMarkers,
                         onStatus = { msg ->
                             _uiState.update { cur ->
                                 cur.copy(pipeline = cur.pipeline.copy(statusDetail = msg))
@@ -672,6 +704,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setCompareFrame(index: Int?) = _uiState.update { it.copy(compareFrameIndex = index) }
+
+    fun extractAndShareFrame(timestampMs: Long) {
+        val st = _uiState.value
+        val uriStr = st.selectedVideoUri ?: run {
+            _uiState.update { it.copy(errorMessage = "Load a video before extracting a frame.") }
+            return
+        }
+        val projectId = st.activeProjectId ?: "frame"
+        viewModelScope.launch {
+            _uiState.update { it.copy(infoMessage = "Extracting source frame at ${com.example.domain.formatTimecode(timestampMs)}...") }
+            inspector.extractSingleHighResFrame(Uri.parse(uriStr), timestampMs, projectId)
+                .onSuccess { file ->
+                    _uiState.update { it.copy(infoMessage = "Extracted ${file.name}") }
+                    shareFile(file.absolutePath, "image/jpeg", "Share Extracted Frame")
+                }
+                .onFailure { e ->
+                    _uiState.update { it.copy(errorMessage = "Frame extraction failed: ${e.localizedMessage ?: "Decode error"}") }
+                }
+        }
+    }
 
     fun jumpToTimestamp(ms: Long) {
         val frames = _uiState.value.extractedFrames

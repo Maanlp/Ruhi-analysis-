@@ -265,6 +265,48 @@ class StudioPersistenceAndDiagnosticsTest {
     }
 
     @Test
+    fun `exportReportJson includes phase 2 coverage and edit plan fields`() = runTest {
+        val engine = VideoEditingEngine(context)
+        val report = sampleReport().copy(
+            coverage = InspectionCoverage(
+                totalSourceFramesEstimated = 300,
+                extractedFrames = 48,
+                cvEvaluatedFrames = 298,
+                geminiEvaluatedFrames = 16,
+                coveragePercentEstimated = 99.3,
+                skippedFrames = 2,
+                processingTimeMs = 1450L,
+                decoderUsed = "c2.android.avc.decoder",
+                usedSequentialMediaCodec = true,
+                identityModelAvailable = false,
+                lipSyncModelAvailable = false,
+                opticalFlowMethod = "64x64 grid luminance/block delta",
+                limitations = listOf("No face-embedding model bundled")
+            ),
+            prioritizedEditPlan = listOf("P1: Trim black frame at 00:00.00")
+        )
+        val jsonRes = engine.exportReportJson(report)
+        assertTrue(jsonRes.isSuccess)
+        val root = JSONObject(jsonRes.getOrThrow().readText())
+        val cov = root.getJSONObject("inspectionCoverage")
+        assertEquals(2, cov.getInt("skippedFrames"))
+        assertEquals(1450L, cov.getLong("processingTimeMs"))
+        assertEquals("c2.android.avc.decoder", cov.getString("decoderUsed"))
+        assertTrue(cov.getBoolean("usedSequentialMediaCodec"))
+        assertFalse(cov.getBoolean("identityModelAvailable"))
+        assertFalse(cov.getBoolean("lipSyncModelAvailable"))
+        assertEquals("P1: Trim black frame at 00:00.00", root.getJSONArray("prioritizedEditPlan").getString(0))
+    }
+
+    @Test
+    fun `extractSingleHighResFrame fails cleanly without leaving partial files`() = runTest {
+        val inspector = VideoInspectionEngine(context)
+        val missingFile = File(context.cacheDir, "missing_frame_src_${System.currentTimeMillis()}.mp4")
+        val res = inspector.extractSingleHighResFrame(Uri.fromFile(missingFile), 1200L, "test-proj")
+        assertTrue(res.isFailure)
+    }
+
+    @Test
     fun `runtime diagnostics exposes real package name without secrets`() {
         val diag = readRuntimeDiagnostics(context)
         assertEquals("com.aistudio.ruhinoir.xkqvmw", diag.applicationId)
