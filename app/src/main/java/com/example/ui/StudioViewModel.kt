@@ -22,7 +22,11 @@ import com.example.domain.AnalysisMode
 import com.example.domain.AnalysisReport
 import com.example.domain.AnalysisStage
 import com.example.domain.AudioAnalysisResult
+import com.example.domain.ColorGradeParams
+import com.example.domain.ColorGradePreset
+import com.example.domain.DeviceEncoderCapabilities
 import com.example.domain.EditPlan
+import com.example.domain.ExportInspectionComparison
 import com.example.domain.ExportResult
 import com.example.domain.ExtractedFrame
 import com.example.domain.FrameDefectMarker
@@ -33,8 +37,10 @@ import com.example.domain.ReferenceCategory
 import com.example.domain.ReportLanguage
 import com.example.domain.SamplingOption
 import com.example.domain.StudioDestination
+import com.example.domain.TimelineSegmentEdit
 import com.example.domain.VideoTechnicalMetadata
 import com.example.domain.WeightedScoringEngine
+import com.example.media.ColorAndAudioMath
 import com.example.media.VideoEditingEngine
 import com.example.media.VideoInspectionEngine
 import kotlinx.coroutines.CancellationException
@@ -94,8 +100,12 @@ data class StudioUiState(
     val seekRequestMs: Long? = null,
     val editPlan: EditPlan = EditPlan(),
     val isExporting: Boolean = false,
+    val isVerifyingExport: Boolean = false,
     val exportProgressText: String = "",
+    val exportProgressFraction: Float? = null,
     val latestExport: ExportResult? = null,
+    val latestComparison: ExportInspectionComparison? = null,
+    val encoderCapabilities: DeviceEncoderCapabilities? = null,
     val promptStudioOutput: String = "",
     val isGeneratingPrompt: Boolean = false,
     val verifiedInsights: InstagramInsightInput = InstagramInsightInput()
@@ -135,6 +145,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var exportJob: Job? = null
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            val caps = editor.getDeviceEncoderCapabilities()
+            _uiState.update { it.copy(encoderCapabilities = caps) }
+        }
         viewModelScope.launch {
             settingsRepo.settings.collect { s ->
                 _uiState.update { st ->
@@ -214,8 +228,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         audioAnalysis = null,
                         activeReport = null,
                         latestExport = null,
+                        latestComparison = null,
                         pipeline = PipelineProgress(),
-                        editPlan = EditPlan(trimStartMs = 0L, trimEndMs = meta?.durationMs ?: 0L),
+                        editPlan = EditPlan(
+                            trimStartMs = 0L,
+                            trimEndMs = meta?.durationMs ?: 0L,
+                            segments = if ((meta?.durationMs ?: 0L) > 0L) {
+                                listOf(TimelineSegmentEdit(startMs = 0L, endMs = meta!!.durationMs, label = "Main Clip"))
+                            } else emptyList()
+                        ),
                         infoMessage = if (meta != null) "Loaded $name (${meta.effectiveWidth}×${meta.effectiveHeight}, ${meta.orientationLabel})" else "Video validated: $name"
                     )
                 }
@@ -768,15 +789,120 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val st = _uiState.value
         val meta = st.currentMetadata ?: return
         val report = st.activeReport
-        val plan = if (report != null) buildAutoImprovePlan(report, meta) else EditPlan(
-            trimStartMs = 0L,
-            trimEndMs = meta.durationMs,
-            removeBlackFrames = meta.measuredBlackFrames > 0,
-            contrastFactor = 1.06f,
-            saturationFactor = 1.05f,
-            note = "Balanced natural preview preset applied."
+        val proposed = ColorAndAudioMath.buildProposedActionsFromPhase2(
+            meta = meta,
+            temporalSummary = st.temporalSummary,
+            defectMarkers = st.defectMarkers,
+            report = report
         )
-        _uiState.update { it.copy(editPlan = plan, infoMessage = "Auto Improve plan preview applied.") }
+        _uiState.update { cur ->
+            val updated = cur.editPlan.copy(
+                proposedActions = proposed,
+                note = if (proposed.isEmpty()) {
+                    "No urgent Phase 2 cuts flagged. You can still apply colour presets or manual trims."
+                } else {
+                    "Review ${proposed.size} proposed edit(s) below before approving destructive cuts."
+                }
+            )
+            cur.copy(
+                editPlan = updated,
+                infoMessage = if (proposed.isEmpty()) "No destructive cuts recommended by Phase 2." else "${proposed.size} proposed edit(s) ready for your review."
+            )
+        }
+    }
+
+    fun toggleProposedAction(actionId: String) {
+        _uiState.update { st ->
+            st.copy(
+                editPlan = st.editPlan.copy(
+                    proposedActions = st.editPlan.proposedActions.map { a ->
+                        if (a.id == actionId) a.copy(approved = !a.approved) else a
+                    }
+                )
+            )
+        }
+    }
+
+    fun applyApprovedProposedActions() {
+        val st = _uiState.value
+        val meta = st.currentMetadata ?: return
+        val approved = st.editPlan.proposedActions.filter { it.approved }
+        if (approved.isEmpty()) {
+            _uiState.update { it.copy(errorMessage = "Select at least one proposed edit to apply.") }
+            return
+        }
+        val cuts = approved.filter { it.destructive && it.endMs > it.startMs }.map { it.startMs to it.endMs }
+        val newSegments = if (cuts.isNotEmpty()) {
+            ColorAndAudioMath.applyApprovedCutsToSegments(0L, meta.durationMs, cuts)
+        } else {
+            st.editPlan.segments
+        }
+        val applyGrade = approved.any { !it.destructive && it.category == "Colour Grade" }
+        val newGrade = if (applyGrade) {
+            ColorGradeParams.forPreset(ColorGradePreset.SMARTPHONE_PRO)
+        } else {
+            st.editPlan.colorGrade
+        }
+        _uiState.update {
+            it.copy(
+                editPlan = it.editPlan.copy(
+                    segments = newSegments,
+                    colorGrade = newGrade,
+                    exposureOffset = newGrade.exposure,
+                    contrastFactor = newGrade.contrast,
+                    saturationFactor = newGrade.saturation,
+                    warmthOffset = newGrade.temperature,
+                    sharpenAmount = newGrade.sharpness,
+                    note = "Applied ${approved.size} approved edit(s) non-destructively to timeline."
+                ),
+                infoMessage = "Applied ${approved.size} approved edit(s)."
+            )
+        }
+    }
+
+    fun importBackgroundMusic(uri: Uri) {
+        viewModelScope.launch {
+            runCatching {
+                appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val name = withContext(Dispatchers.IO) {
+                var n = "music_track"
+                appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) n = c.getString(0) ?: n
+                }
+                n
+            }
+            val durMs = inspector.readMediaDurationMs(uri).coerceAtLeast(1_000L)
+            _uiState.update { st ->
+                st.copy(
+                    editPlan = st.editPlan.copy(
+                        audioConfig = st.editPlan.audioConfig.copy(
+                            silentExport = false,
+                            musicUriString = uri.toString(),
+                            musicDisplayName = name,
+                            musicStartMs = 0L,
+                            musicEndMs = durMs
+                        )
+                    ),
+                    infoMessage = "Imported music: $name (${com.example.domain.formatTimecode(durMs)})"
+                )
+            }
+        }
+    }
+
+    fun clearBackgroundMusic() {
+        _uiState.update { st ->
+            st.copy(
+                editPlan = st.editPlan.copy(
+                    audioConfig = st.editPlan.audioConfig.copy(
+                        musicUriString = null,
+                        musicDisplayName = "",
+                        musicStartMs = 0L,
+                        musicEndMs = 0L
+                    )
+                )
+            )
+        }
     }
 
     fun exportEditedMp4() {
@@ -785,23 +911,67 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(errorMessage = "Load a video before exporting.") }
             return
         }
+        val currentSettings = settings.value
         exportJob?.cancel()
         exportJob = viewModelScope.launch {
-            _uiState.update { it.copy(isExporting = true, exportProgressText = "Starting export...", errorMessage = null) }
+            _uiState.update {
+                it.copy(
+                    isExporting = true,
+                    isVerifyingExport = false,
+                    exportProgressText = "Starting Media3 export...",
+                    exportProgressFraction = 0.01f,
+                    errorMessage = null
+                )
+            }
             try {
-                val result = editor.exportTrimmedMp4(
+                val result = editor.exportEditedVideo(
                     sourceUri = Uri.parse(uriStr),
                     projectName = st.selectedVideoName.substringBeforeLast("."),
+                    sourceMeta = st.currentMetadata,
+                    sourceAudio = st.audioAnalysis,
                     editPlan = st.editPlan,
-                    onProgress = { msg -> _uiState.update { it.copy(exportProgressText = msg) } }
+                    onProgress = { msg, frac ->
+                        _uiState.update { it.copy(exportProgressText = msg, exportProgressFraction = frac) }
+                    }
                 )
                 result.onSuccess { export ->
+                    var finalExport = export
+                    var comparison: ExportInspectionComparison? = null
+                    if (st.editPlan.exportSettings.autoInspectAfterExport && st.currentMetadata != null) {
+                        _uiState.update {
+                            it.copy(
+                                isVerifyingExport = true,
+                                exportProgressText = "Running Phase 2 verification on exported MP4...",
+                                exportProgressFraction = null
+                            )
+                        }
+                        editor.verifyExportedMp4WithPhase2(
+                            exportedFilePath = export.filePath,
+                            originalMeta = st.currentMetadata,
+                            originalTemporal = st.temporalSummary,
+                            originalAudio = st.audioAnalysis,
+                            scoreTarget = currentSettings.minAcceptableScore,
+                            inspector = inspector,
+                            onProgress = { msg -> _uiState.update { it.copy(exportProgressText = msg) } }
+                        ).onSuccess { cmp ->
+                            comparison = cmp
+                            finalExport = export.copy(comparison = cmp)
+                        }
+                    }
+
                     _uiState.update {
                         it.copy(
                             isExporting = false,
+                            isVerifyingExport = false,
                             exportProgressText = "",
-                            latestExport = export,
-                            infoMessage = "Export verified: ${export.fileName}"
+                            exportProgressFraction = null,
+                            latestExport = finalExport,
+                            latestComparison = comparison,
+                            infoMessage = if (comparison?.integrityVerified == true) {
+                                "Export verified by Phase 2 inspection: ${finalExport.fileName}"
+                            } else {
+                                "Export complete: ${finalExport.fileName}"
+                            }
                         )
                     }
                 }.onFailure { err ->
@@ -809,7 +979,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     _uiState.update {
                         it.copy(
                             isExporting = false,
+                            isVerifyingExport = false,
                             exportProgressText = "",
+                            exportProgressFraction = null,
                             errorMessage = "Export failed: ${err.localizedMessage ?: "Unknown codec error"}"
                         )
                     }
@@ -818,8 +990,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(
                         isExporting = false,
+                        isVerifyingExport = false,
                         exportProgressText = "",
-                        infoMessage = "Export cancelled."
+                        exportProgressFraction = null,
+                        infoMessage = "Export cancelled. Partial output deleted."
                     )
                 }
                 throw e
@@ -1038,17 +1212,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun buildAutoImprovePlan(report: AnalysisReport, meta: VideoTechnicalMetadata): EditPlan {
-        val recStart = report.hookEvaluation?.recommendedStartMs?.coerceIn(0L, (meta.durationMs - 1000L).coerceAtLeast(0L)) ?: 0L
+        val proposed = ColorAndAudioMath.buildProposedActionsFromPhase2(
+            meta = meta,
+            temporalSummary = report.temporalSummary,
+            defectMarkers = report.defectMarkers,
+            report = report
+        )
         return EditPlan(
-            trimStartMs = recStart,
+            trimStartMs = 0L,
             trimEndMs = meta.durationMs,
             removeBlackFrames = meta.measuredBlackFrames > 0,
             removeFrozenPauses = meta.measuredFrozenFrames > 2,
-            exposureOffset = 0.04f,
-            contrastFactor = 1.07f,
-            saturationFactor = 1.06f,
-            warmthOffset = 0.02f,
-            note = "Suggested trim start ${com.example.domain.formatTimecode(recStart)}, natural rich contrast/saturation, preserving original skin tone."
+            segments = if (meta.durationMs > 0L) {
+                listOf(TimelineSegmentEdit(startMs = 0L, endMs = meta.durationMs, label = "Main Clip"))
+            } else emptyList(),
+            proposedActions = proposed,
+            note = if (proposed.isNotEmpty()) {
+                "${proposed.size} Phase 2 suggestion(s) ready in Editing Studio → Timeline for approval."
+            } else {
+                "Source looks clean; choose a colour preset or manual cuts in Editing Studio."
+            }
         )
     }
 }

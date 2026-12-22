@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -12,28 +13,34 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.CompareArrows
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.domain.EditPlan
+import com.example.domain.StudioDestination
+import com.example.domain.TimelineSegmentEdit
 import com.example.domain.formatBytes
 import com.example.domain.formatTimecode
 import com.example.ui.StudioUiState
@@ -42,31 +49,46 @@ import com.example.ui.components.MetricTile
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StudioCard
 import com.example.ui.components.VideoPlayerBox
+import com.example.ui.theme.VerdictAmber
 import com.example.ui.theme.VerdictEmerald
+
+private enum class EditTab(val label: String) {
+    COLOUR("Colour"),
+    TIMELINE("Timeline"),
+    TEXT("Text"),
+    AUDIO("Audio"),
+    EXPORT("Export")
+}
 
 @Composable
 fun EditingStudioScreen(
     uiState: StudioUiState,
     onPickVideo: () -> Unit,
+    onPickMusic: () -> Unit,
+    onClearMusic: () -> Unit,
     onUpdateEditPlan: ((EditPlan) -> EditPlan) -> Unit,
     onAutoImprove: () -> Unit,
+    onToggleProposal: (String) -> Unit,
+    onApplyApprovedProposals: () -> Unit,
     onExportMp4: () -> Unit,
     onCancelExport: () -> Unit,
-    onShareExport: (String) -> Unit
+    onShareExport: (String) -> Unit,
+    onNavigate: (StudioDestination) -> Unit
 ) {
     val uri = uiState.selectedVideoUri
     val meta = uiState.currentMetadata
     val plan = uiState.editPlan
+    var activeTab by remember { mutableStateOf(EditTab.COLOUR) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
             SectionHeader(
                 title = "Editing Studio",
-                subtitle = "Non-destructive preview & lossless MP4 trim/mux export",
+                subtitle = "Phase 3 • Real Media3 GPU, Text Burn-In, Audio DSP & Multi-Segment Engine",
                 icon = Icons.Outlined.AutoFixHigh
             )
         }
@@ -75,7 +97,7 @@ fun EditingStudioScreen(
             item {
                 EmptyStatePanel(
                     title = "Load a video to edit",
-                    description = "Adjust trim in/out points, live colour preview, Instagram safe-zone guides, text overlays, and export a verified trimmed MP4 without altering your original source file.",
+                    description = "Apply real GPU colour grading, skin-tone protection, multi-segment cuts, timed text burn-in, audio mixing, and export verified MP4s without altering your original source file.",
                     actionLabel = "Select Video",
                     onAction = onPickVideo,
                     icon = Icons.Outlined.AutoFixHigh
@@ -85,125 +107,91 @@ fun EditingStudioScreen(
         }
 
         item {
-            VideoPlayerBox(
-                uriString = uri,
-                editPlan = plan
-            )
+            VideoPlayerBox(uriString = uri, editPlan = plan)
         }
 
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = onAutoImprove,
-                    modifier = Modifier.weight(1f).testTag("auto_improve_btn")
+                Row(
+                    modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Icon(Icons.Outlined.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Auto Improve Plan")
+                    EditTab.entries.forEach { tab ->
+                        FilterChip(
+                            selected = activeTab == tab,
+                            onClick = { activeTab = tab },
+                            label = { Text(tab.label) },
+                            modifier = Modifier.testTag("edit_tab_${tab.name.lowercase()}")
+                        )
+                    }
                 }
-                OutlinedButton(
-                    onClick = { onUpdateEditPlan { EditPlan(trimStartMs = 0L, trimEndMs = meta.durationMs) } },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Reset Edits")
-                }
+            }
+            if (plan.note.isNotBlank()) {
+                Text(
+                    plan.note,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
             }
         }
 
-        // Trim Controls (Actually exported in MP4 remux!)
         item {
-            val dur = meta.durationMs.coerceAtLeast(1000L).toFloat()
-            StudioCard {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionHeader("Trim & Audio Export", "Applied losslessly during MediaMuxer MP4 export")
-                    Text("Trim Start: ${formatTimecode(plan.trimStartMs)}", style = MaterialTheme.typography.labelMedium)
-                    Slider(
-                        value = plan.trimStartMs.toFloat().coerceIn(0f, dur),
-                        onValueChange = { v ->
-                            onUpdateEditPlan { it.copy(trimStartMs = v.toLong().coerceAtMost((it.trimEndMs - 500L).coerceAtLeast(0L))) }
-                        },
-                        valueRange = 0f..dur
-                    )
-                    Text("Trim End: ${formatTimecode(if (plan.trimEndMs > 0L) plan.trimEndMs else meta.durationMs)}", style = MaterialTheme.typography.labelMedium)
-                    Slider(
-                        value = (if (plan.trimEndMs > 0L) plan.trimEndMs else meta.durationMs).toFloat().coerceIn(0f, dur),
-                        onValueChange = { v ->
-                            onUpdateEditPlan { it.copy(trimEndMs = v.toLong().coerceAtLeast(it.trimStartMs + 500L)) }
-                        },
-                        valueRange = 0f..dur
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Mute Audio Track in Export", style = MaterialTheme.typography.titleSmall)
-                        Switch(checked = plan.muteAudio, onCheckedChange = { m -> onUpdateEditPlan { it.copy(muteAudio = m) } })
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(0, 90, 180, 270).forEach { deg ->
-                            FilterChip(
-                                selected = plan.rotationDegrees == deg,
-                                onClick = { onUpdateEditPlan { it.copy(rotationDegrees = deg) } },
-                                label = { Text("${deg}°") }
-                            )
-                        }
-                    }
-                }
+            when (activeTab) {
+                EditTab.COLOUR -> ColourGradingPanel(plan = plan, onUpdateEditPlan = onUpdateEditPlan)
+                EditTab.TIMELINE -> TimelinePanel(
+                    plan = plan,
+                    sourceDurationMs = meta.durationMs,
+                    onUpdateEditPlan = onUpdateEditPlan,
+                    onScanPhase2Proposals = onAutoImprove,
+                    onToggleProposal = onToggleProposal,
+                    onApplyApprovedProposals = onApplyApprovedProposals
+                )
+                EditTab.TEXT -> TextOverlaysPanel(
+                    plan = plan,
+                    sourceDurationMs = meta.durationMs,
+                    onUpdateEditPlan = onUpdateEditPlan
+                )
+                EditTab.AUDIO -> AudioEditPanel(
+                    plan = plan,
+                    onUpdateEditPlan = onUpdateEditPlan,
+                    onPickMusic = onPickMusic,
+                    onClearMusic = onClearMusic
+                )
+                EditTab.EXPORT -> ExportSettingsPanel(
+                    plan = plan,
+                    encoderCaps = uiState.encoderCapabilities,
+                    srcWidth = meta.width,
+                    srcHeight = meta.height,
+                    onUpdateEditPlan = onUpdateEditPlan
+                )
             }
         }
 
-        // Color & Overlay Live Preview Controls
-        item {
-            StudioCard {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionHeader(
-                        "Live Colour & Safe-Zone Preview",
-                        "Preserves natural skin tone; non-destructive preview recipe"
-                    )
-                    SliderRow("Exposure", plan.exposureOffset, -0.8f..0.8f) { v -> onUpdateEditPlan { it.copy(exposureOffset = v) } }
-                    SliderRow("Contrast", plan.contrastFactor, 0.7f..1.4f) { v -> onUpdateEditPlan { it.copy(contrastFactor = v) } }
-                    SliderRow("Saturation", plan.saturationFactor, 0.5f..1.5f) { v -> onUpdateEditPlan { it.copy(saturationFactor = v) } }
-                    SliderRow("Warmth", plan.warmthOffset, -0.6f..0.6f) { v -> onUpdateEditPlan { it.copy(warmthOffset = v) } }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Instagram Reels Safe-Zone Overlay", style = MaterialTheme.typography.titleSmall)
-                        Switch(checked = plan.showSafeZones, onCheckedChange = { s -> onUpdateEditPlan { it.copy(showSafeZones = s) } })
-                    }
-
-                    OutlinedTextField(
-                        value = plan.textOverlay,
-                        onValueChange = { txt -> onUpdateEditPlan { it.copy(textOverlay = txt) } },
-                        label = { Text("Text Hook Overlay Preview (optional)") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("Top-Safe", "Center", "Bottom-Safe").forEach { pos ->
-                            FilterChip(
-                                selected = plan.textOverlayPosition == pos,
-                                onClick = { onUpdateEditPlan { it.copy(textOverlayPosition = pos) } },
-                                label = { Text(pos) }
-                            )
-                        }
-                    }
-                    if (plan.note.isNotBlank()) {
-                        Text(plan.note, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                    }
-                }
-            }
-        }
-
-        // MP4 Export Action & Verification
+        // Persistent Export & Verification Card
         item {
             StudioCard {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SectionHeader("MP4 Export Engine", "Original resolution & frame rate preserved by default")
-                    if (uiState.isExporting) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Media3 MP4 Export & Verify", style = MaterialTheme.typography.titleMedium)
+                        OutlinedButton(onClick = {
+                            onUpdateEditPlan {
+                                EditPlan(
+                                    trimStartMs = 0L,
+                                    trimEndMs = meta.durationMs,
+                                    segments = listOf(TimelineSegmentEdit(startMs = 0L, endMs = meta.durationMs, label = "Main Clip"))
+                                )
+                            }
+                        }) { Text("Reset All") }
+                    }
+
+                    if (uiState.isExporting || uiState.isVerifyingExport) {
+                        val frac = uiState.exportProgressFraction
+                        if (frac != null) {
+                            LinearProgressIndicator(progress = { frac.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -212,15 +200,12 @@ fun EditingStudioScreen(
                             Row(
                                 modifier = Modifier.weight(1f),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                                Text(uiState.exportProgressText.ifBlank { "Exporting MP4..." }, style = MaterialTheme.typography.bodySmall)
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Text(uiState.exportProgressText.ifBlank { "Rendering MP4..." }, style = MaterialTheme.typography.bodySmall)
                             }
-                            OutlinedButton(
-                                onClick = onCancelExport,
-                                modifier = Modifier.testTag("cancel_export_btn")
-                            ) {
+                            OutlinedButton(onClick = onCancelExport, modifier = Modifier.testTag("cancel_export_btn")) {
                                 Text("Cancel")
                             }
                         }
@@ -231,14 +216,14 @@ fun EditingStudioScreen(
                         ) {
                             Icon(Icons.Outlined.Download, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
-                            Text("Export Verified MP4")
+                            Text("Export & Verify MP4")
                         }
                     }
 
                     uiState.latestExport?.let { exp ->
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = VerdictEmerald, modifier = Modifier.size(18.dp))
-                            Text("Verified: ${exp.fileName}", style = MaterialTheme.typography.titleSmall, color = VerdictEmerald)
+                            Text("${exp.exportMode}: ${exp.fileName}", style = MaterialTheme.typography.titleSmall, color = VerdictEmerald)
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             MetricTile("Resolution", "${exp.width}×${exp.height}", Modifier.weight(1f))
@@ -246,33 +231,46 @@ fun EditingStudioScreen(
                             MetricTile("Size", formatBytes(exp.fileSizeBytes), Modifier.weight(1f))
                         }
                         Text(exp.verificationNote, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        OutlinedButton(
-                            onClick = { onShareExport(exp.filePath) },
-                            modifier = Modifier.fillMaxWidth().testTag("share_mp4_button")
-                        ) {
-                            Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Save / Share Exported MP4")
+
+                        exp.comparison?.let { cmp ->
+                            if (cmp.remainingDefects.isNotEmpty()) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = VerdictAmber, modifier = Modifier.size(16.dp))
+                                    Text("${cmp.remainingDefects.size} post-export item(s) to review", style = MaterialTheme.typography.labelMedium, color = VerdictAmber)
+                                }
+                                cmp.remainingDefects.forEach { d ->
+                                    Text("• $d", style = MaterialTheme.typography.bodySmall, color = VerdictAmber)
+                                }
+                            } else {
+                                Text(
+                                    "✓ Phase 2 local checks passed (${cmp.audioSyncStatus})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = VerdictEmerald
+                                )
+                            }
+                        }
+
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { onNavigate(StudioDestination.COMPARE) },
+                                modifier = Modifier.weight(1f).testTag("open_compare_btn")
+                            ) {
+                                Icon(Icons.AutoMirrored.Outlined.CompareArrows, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Compare")
+                            }
+                            Button(
+                                onClick = { onShareExport(exp.filePath) },
+                                modifier = Modifier.weight(1f).testTag("share_mp4_button")
+                            ) {
+                                Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Share MP4")
+                            }
                         }
                     }
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun SliderRow(
-    label: String,
-    value: Float,
-    range: ClosedFloatingPointRange<Float>,
-    onChange: (Float) -> Unit
-) {
-    Column {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(label, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
-            Text("%.2f".format(value), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-        }
-        Slider(value = value, onValueChange = onChange, valueRange = range)
     }
 }

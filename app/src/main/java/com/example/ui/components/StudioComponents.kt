@@ -400,24 +400,8 @@ fun VideoPlayerBox(
                     }
                 }
                 if (editPlan != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                    val cm = ColorMatrix().apply {
-                        setSaturation(editPlan.saturationFactor)
-                        val exp = 1f + editPlan.exposureOffset * 0.45f
-                        val c = editPlan.contrastFactor
-                        val t = (-0.5f * c + 0.5f) * 255f
-                        val rW = 1f + editPlan.warmthOffset * 0.14f
-                        val bW = 1f - editPlan.warmthOffset * 0.14f
-                        postConcat(
-                            ColorMatrix(
-                                floatArrayOf(
-                                    c * exp * rW, 0f, 0f, 0f, t,
-                                    0f, c * exp, 0f, 0f, t,
-                                    0f, 0f, c * exp * bW, 0f, t,
-                                    0f, 0f, 0f, 1f, 0f
-                                )
-                            )
-                        )
-                    }
+                    val matrixValues = com.example.media.ColorAndAudioMath.buildPreviewColorMatrix(editPlan.colorGrade)
+                    val cm = ColorMatrix(matrixValues)
                     vv.foreground = null
                     runCatching {
                         val filter = ColorMatrixColorFilter(cm)
@@ -445,6 +429,25 @@ fun VideoPlayerBox(
             }
         }
 
+        // Aspect ratio indicator badge when cropped/framed
+        val aspectLabel = editPlan?.exportSettings?.aspectRatio?.label
+        if (aspectLabel != null && aspectLabel != "Original") {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp),
+                shape = RoundedCornerShape(6.dp),
+                color = Color.Black.copy(alpha = 0.62f)
+            ) {
+                Text(
+                    text = "Export $aspectLabel",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+
         // Safe zone guide overlay for Instagram Reels
         if (editPlan?.showSafeZones == true) {
             Box(
@@ -466,9 +469,34 @@ fun VideoPlayerBox(
             }
         }
 
-        // Live non-destructive text overlay preview
+        // Live non-destructive timed multi-layer text preview (mirrors TextLayerBitmapOverlay burn-in)
         val plan = editPlan
-        if (plan != null && plan.textOverlay.isNotBlank()) {
+        if (plan != null && plan.textLayers.isNotEmpty()) {
+            plan.textLayers.filter { it.text.isNotBlank() }.forEach { layer ->
+                val yAlign = when {
+                    layer.posY < 0.36f -> Alignment.TopCenter
+                    layer.posY > 0.64f -> Alignment.BottomCenter
+                    else -> Alignment.Center
+                }
+                Text(
+                    text = layer.text,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        fontWeight = if (layer.isBold) FontWeight.Bold else FontWeight.Normal
+                    ),
+                    color = Color(layer.colorArgb.toInt()).copy(alpha = layer.opacity.coerceIn(0.1f, 1f)),
+                    modifier = Modifier
+                        .align(yAlign)
+                        .padding(horizontal = 24.dp, vertical = 36.dp)
+                        .then(
+                            if (layer.backgroundEnabled) {
+                                Modifier
+                                    .background(Color(layer.backgroundColorArgb.toInt()), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            } else Modifier
+                        )
+                )
+            }
+        } else if (plan != null && plan.textOverlay.isNotBlank()) {
             val align = when (plan.textOverlayPosition) {
                 "Center" -> Alignment.Center
                 "Bottom-Safe" -> Alignment.BottomCenter

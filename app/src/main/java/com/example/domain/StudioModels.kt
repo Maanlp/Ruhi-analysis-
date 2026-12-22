@@ -399,7 +399,7 @@ data class EditPlan(
     val trimEndMs: Long = 0L,
     val removeBlackFrames: Boolean = false,
     val removeFrozenPauses: Boolean = false,
-    val exposureOffset: Float = 0f,     // -1f..1f
+    val exposureOffset: Float = 0f,     // -1f..1f (legacy mirror of colorGrade.exposure)
     val contrastFactor: Float = 1f,     // 0.6f..1.5f
     val saturationFactor: Float = 1f,   // 0.4f..1.6f
     val warmthOffset: Float = 0f,       // -1f..1f
@@ -411,7 +411,17 @@ data class EditPlan(
     val showSafeZones: Boolean = false,
     val textOverlay: String = "",
     val textOverlayPosition: String = "Top-Safe",
-    val note: String = ""
+    val note: String = "",
+    // Phase 3 non-destructive professional editing engine state
+    val colorGrade: ColorGradeParams = ColorGradeParams(),
+    val segments: List<TimelineSegmentEdit> = emptyList(),
+    val textLayers: List<TextOverlayLayer> = emptyList(),
+    val audioConfig: AudioEditConfig = AudioEditConfig(),
+    val exportSettings: ExportSettings = ExportSettings(),
+    val proposedActions: List<ProposedEditAction> = emptyList(),
+    val loopPrep: Boolean = false,
+    val beatMarkersMs: List<Long> = emptyList(),
+    val hookTargetMs: Long = 3000L
 )
 
 data class ExportConfig(
@@ -431,7 +441,15 @@ data class ExportResult(
     val height: Int,
     val hasAudio: Boolean,
     val exportMode: String,
-    val verificationNote: String
+    val verificationNote: String,
+    val fps: Double? = null,
+    val bitrateBps: Long? = null,
+    val videoCodec: String? = null,
+    val burnedInColorGrade: Boolean = false,
+    val burnedInTextCount: Int = 0,
+    val audioProcessed: Boolean = false,
+    val hasMixedMusic: Boolean = false,
+    val comparison: ExportInspectionComparison? = null
 )
 
 data class InstagramInsightInput(

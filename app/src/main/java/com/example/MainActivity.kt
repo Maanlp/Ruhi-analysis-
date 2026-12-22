@@ -163,6 +163,12 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
         if (uri != null) viewModel.analyzeCustomAudioTrack(uri)
     }
 
+    val musicImportPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) viewModel.importBackgroundMusic(uri)
+    }
+
     val launchVideoPicker = {
         videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
     }
@@ -457,17 +463,25 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
                                 StudioDestination.COMPARE -> VideoComparisonScreen(
                                     projects = projects,
                                     minAcceptableScore = settings.minAcceptableScore,
+                                    originalVideoUri = uiState.selectedVideoUri,
+                                    exportedFilePath = uiState.latestExport?.filePath,
+                                    exportComparison = uiState.latestComparison,
                                     onNavigate = viewModel::navigate
                                 )
 
                                 StudioDestination.EDIT -> EditingStudioScreen(
                                     uiState = uiState,
                                     onPickVideo = launchVideoPicker,
+                                    onPickMusic = { musicImportPicker.launch("audio/*") },
+                                    onClearMusic = viewModel::clearBackgroundMusic,
                                     onUpdateEditPlan = viewModel::updateEditPlan,
                                     onAutoImprove = viewModel::applyAutoImprovePlan,
+                                    onToggleProposal = viewModel::toggleProposedAction,
+                                    onApplyApprovedProposals = viewModel::applyApprovedProposedActions,
                                     onExportMp4 = viewModel::exportEditedMp4,
                                     onCancelExport = viewModel::cancelExport,
-                                    onShareExport = { path -> viewModel.shareFile(path, "video/mp4", "Share Exported MP4") }
+                                    onShareExport = { path -> viewModel.shareFile(path, "video/mp4", "Share Exported MP4") },
+                                    onNavigate = viewModel::navigate
                                 )
 
                                 StudioDestination.AUDIO -> AudioMusicScreen(
