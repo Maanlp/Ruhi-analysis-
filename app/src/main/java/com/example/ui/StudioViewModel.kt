@@ -26,12 +26,17 @@ import com.example.domain.ColorGradeParams
 import com.example.domain.ColorGradePreset
 import com.example.domain.DeviceEncoderCapabilities
 import com.example.domain.EditPlan
+import com.example.domain.EnhancementConfig
+import com.example.domain.EnhancementDeviceProfile
+import com.example.domain.EnhancementResult
 import com.example.domain.ExportInspectionComparison
 import com.example.domain.ExportResult
 import com.example.domain.ExtractedFrame
 import com.example.domain.FrameDefectMarker
 import com.example.domain.InstagramInsightInput
+import com.example.domain.InstalledModelStatus
 import com.example.domain.LocalTemporalSummary
+import com.example.domain.ModelSlotId
 import com.example.domain.ProcessingPreset
 import com.example.domain.ReferenceCategory
 import com.example.domain.ReportLanguage
@@ -40,6 +45,9 @@ import com.example.domain.StudioDestination
 import com.example.domain.TimelineSegmentEdit
 import com.example.domain.VideoTechnicalMetadata
 import com.example.domain.WeightedScoringEngine
+import com.example.enhancement.DeviceCapabilityProfiler
+import com.example.enhancement.OnnxModelRegistry
+import com.example.enhancement.VideoEnhancementEngine
 import com.example.media.ColorAndAudioMath
 import com.example.media.VideoEditingEngine
 import com.example.media.VideoInspectionEngine
@@ -106,6 +114,15 @@ data class StudioUiState(
     val latestExport: ExportResult? = null,
     val latestComparison: ExportInspectionComparison? = null,
     val encoderCapabilities: DeviceEncoderCapabilities? = null,
+    // Phase 4: Advanced Video Enhancement state
+    val enhancementConfig: EnhancementConfig = EnhancementConfig(),
+    val deviceProfile: EnhancementDeviceProfile? = null,
+    val modelStatuses: List<InstalledModelStatus> = emptyList(),
+    val isEnhancing: Boolean = false,
+    val enhanceProgressText: String = "",
+    val enhanceProgressFraction: Float? = null,
+    val latestEnhancement: EnhancementResult? = null,
+    val pendingModelSlot: ModelSlotId? = null,
     val promptStudioOutput: String = "",
     val isGeneratingPrompt: Boolean = false,
     val verifiedInsights: InstagramInsightInput = InstagramInsightInput()
@@ -118,6 +135,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val settingsRepo = SettingsRepository(appContext)
     private val inspector = VideoInspectionEngine(appContext)
     private val editor = VideoEditingEngine(appContext)
+    private val modelRegistry = OnnxModelRegistry(appContext)
+    private val enhancer = VideoEnhancementEngine(appContext, modelRegistry)
     private val gemini = GeminiAnalysisService()
 
     val settings: StateFlow<StudioSettings> = settingsRepo.settings.stateIn(
@@ -143,11 +162,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private var activeAnalysisJob: Job? = null
     private var exportJob: Job? = null
+    private var enhanceJob: Job? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
             val caps = editor.getDeviceEncoderCapabilities()
-            _uiState.update { it.copy(encoderCapabilities = caps) }
+            val profile = DeviceCapabilityProfiler.profile(appContext)
+            val statuses = modelRegistry.listStatuses()
+            _uiState.update {
+                it.copy(
+                    encoderCapabilities = caps,
+                    deviceProfile = profile,
+                    modelStatuses = statuses,
+                    enhancementConfig = it.enhancementConfig.copy(performanceMode = profile.recommendedMode)
+                )
+            }
         }
         viewModelScope.launch {
             settingsRepo.settings.collect { s ->
@@ -254,6 +283,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun clearSelectedVideo() {
         cancelAnalysis()
         cancelExport()
+        cancelEnhancement()
         _uiState.update {
             it.copy(
                 activeProjectId = null,
@@ -267,6 +297,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 audioAnalysis = null,
                 activeReport = null,
                 latestExport = null,
+                latestComparison = null,
+                latestEnhancement = null,
                 pipeline = PipelineProgress(),
                 editPlan = EditPlan()
             )
@@ -1004,6 +1036,140 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun cancelExport() {
         exportJob?.cancel()
         exportJob = null
+    }
+
+    // ---- Phase 4: Advanced Video Enhancement ----
+
+    fun refreshDeviceProfile() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val profile = DeviceCapabilityProfiler.profile(appContext)
+            _uiState.update { it.copy(deviceProfile = profile) }
+        }
+    }
+
+    fun refreshModelStatuses() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val statuses = modelRegistry.listStatuses()
+            _uiState.update { st ->
+                val srValid = statuses.firstOrNull { it.slot == ModelSlotId.SUPER_RESOLUTION }?.isValidated == true
+                st.copy(
+                    modelStatuses = statuses,
+                    enhancementConfig = if (!srValid && st.enhancementConfig.enableOnnxSuperRes) {
+                        st.enhancementConfig.copy(enableOnnxSuperRes = false)
+                    } else st.enhancementConfig
+                )
+            }
+        }
+    }
+
+    fun updateEnhancementConfig(transform: (EnhancementConfig) -> EnhancementConfig) {
+        _uiState.update { st ->
+            val next = transform(st.enhancementConfig)
+            val srValid = st.modelStatuses.firstOrNull { it.slot == ModelSlotId.SUPER_RESOLUTION }?.isValidated == true
+            val safeNext = if (next.enableOnnxSuperRes && !srValid) next.copy(enableOnnxSuperRes = false) else next
+            st.copy(enhancementConfig = safeNext)
+        }
+    }
+
+    fun setPendingModelSlot(slot: ModelSlotId?) {
+        _uiState.update { it.copy(pendingModelSlot = slot) }
+    }
+
+    fun importOnnxModel(slot: ModelSlotId, uri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(pendingModelSlot = null, infoMessage = "Validating ${slot.displayName} with ONNX Runtime...") }
+            modelRegistry.importModelFromUri(slot, uri)
+                .onSuccess { status ->
+                    refreshModelStatuses()
+                    _uiState.update { it.copy(infoMessage = "Installed & validated: ${status.slot.displayName}") }
+                }
+                .onFailure { err ->
+                    refreshModelStatuses()
+                    _uiState.update { it.copy(errorMessage = "Model validation failed: ${err.localizedMessage ?: "Invalid ONNX file"}") }
+                }
+        }
+    }
+
+    fun removeOnnxModel(slot: ModelSlotId) {
+        viewModelScope.launch(Dispatchers.IO) {
+            modelRegistry.removeModel(slot)
+            refreshModelStatuses()
+            _uiState.update { it.copy(infoMessage = "Removed ${slot.displayName} from local storage.") }
+        }
+    }
+
+    fun enhanceVideo() {
+        val st = _uiState.value
+        val uriStr = st.selectedVideoUri ?: run {
+            _uiState.update { it.copy(errorMessage = "Load a video before running enhancement.") }
+            return
+        }
+        val currentSettings = settings.value
+        enhanceJob?.cancel()
+        enhanceJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isEnhancing = true,
+                    enhanceProgressText = "Profiling device & initializing Phase 4 pipeline...",
+                    enhanceProgressFraction = 0.02f,
+                    errorMessage = null
+                )
+            }
+            try {
+                val res = enhancer.enhanceVideo(
+                    sourceUri = Uri.parse(uriStr),
+                    projectName = st.selectedVideoName.substringBeforeLast("."),
+                    sourceMeta = st.currentMetadata,
+                    sourceTemporal = st.temporalSummary,
+                    sourceAudio = st.audioAnalysis,
+                    editedMeta = st.latestComparison?.exportedMeta,
+                    editedTemporal = st.latestComparison?.exportedTemporal,
+                    editPlan = st.editPlan,
+                    config = st.enhancementConfig,
+                    scoreTarget = currentSettings.minAcceptableScore,
+                    inspector = inspector,
+                    onProgress = { msg, frac ->
+                        _uiState.update { it.copy(enhanceProgressText = msg, enhanceProgressFraction = frac) }
+                    }
+                )
+                res.onSuccess { enhanced ->
+                    _uiState.update {
+                        it.copy(
+                            isEnhancing = false,
+                            enhanceProgressText = "",
+                            enhanceProgressFraction = null,
+                            latestEnhancement = enhanced,
+                            infoMessage = "Enhanced MP4 ready & verified: ${enhanced.fileName}"
+                        )
+                    }
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    _uiState.update {
+                        it.copy(
+                            isEnhancing = false,
+                            enhanceProgressText = "",
+                            enhanceProgressFraction = null,
+                            errorMessage = "Enhancement failed: ${err.localizedMessage ?: "Unknown processing error"}"
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isEnhancing = false,
+                        enhanceProgressText = "",
+                        enhanceProgressFraction = null,
+                        infoMessage = "Enhancement cancelled. Temporary files deleted."
+                    )
+                }
+                throw e
+            }
+        }
+    }
+
+    fun cancelEnhancement() {
+        enhanceJob?.cancel()
+        enhanceJob = null
     }
 
     fun shareFile(filePath: String, mimeType: String, title: String) {

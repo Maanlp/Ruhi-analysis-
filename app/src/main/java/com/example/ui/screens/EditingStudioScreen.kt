@@ -39,6 +39,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.domain.EditPlan
+import com.example.domain.EnhancementConfig
+import com.example.domain.ModelSlotId
 import com.example.domain.StudioDestination
 import com.example.domain.TimelineSegmentEdit
 import com.example.domain.formatBytes
@@ -57,6 +59,7 @@ private enum class EditTab(val label: String) {
     TIMELINE("Timeline"),
     TEXT("Text"),
     AUDIO("Audio"),
+    ENHANCE("Enhance"),
     EXPORT("Export")
 }
 
@@ -73,6 +76,12 @@ fun EditingStudioScreen(
     onExportMp4: () -> Unit,
     onCancelExport: () -> Unit,
     onShareExport: (String) -> Unit,
+    onUpdateEnhancementConfig: ((EnhancementConfig) -> EnhancementConfig) -> Unit,
+    onRefreshDeviceProfile: () -> Unit,
+    onImportModel: (ModelSlotId) -> Unit,
+    onRemoveModel: (ModelSlotId) -> Unit,
+    onEnhanceVideo: () -> Unit,
+    onCancelEnhancement: () -> Unit,
     onNavigate: (StudioDestination) -> Unit
 ) {
     val uri = uiState.selectedVideoUri
@@ -88,7 +97,7 @@ fun EditingStudioScreen(
         item {
             SectionHeader(
                 title = "Editing Studio",
-                subtitle = "Phase 3 • Real Media3 GPU, Text Burn-In, Audio DSP & Multi-Segment Engine",
+                subtitle = "Phase 3 & 4 • Media3 GPU Editing, Denoise, Detail, Interpolation & ONNX Runtime",
                 icon = Icons.Outlined.AutoFixHigh
             )
         }
@@ -157,6 +166,18 @@ fun EditingStudioScreen(
                     onUpdateEditPlan = onUpdateEditPlan,
                     onPickMusic = onPickMusic,
                     onClearMusic = onClearMusic
+                )
+                EditTab.ENHANCE -> EnhancementStudioPanel(
+                    uiState = uiState,
+                    sourceFps = meta.averageFps,
+                    onUpdateConfig = onUpdateEnhancementConfig,
+                    onRefreshDeviceProfile = onRefreshDeviceProfile,
+                    onImportModel = onImportModel,
+                    onRemoveModel = onRemoveModel,
+                    onEnhanceVideo = onEnhanceVideo,
+                    onCancelEnhancement = onCancelEnhancement,
+                    onShareEnhanced = onShareExport,
+                    onNavigate = onNavigate
                 )
                 EditTab.EXPORT -> ExportSettingsPanel(
                     plan = plan,

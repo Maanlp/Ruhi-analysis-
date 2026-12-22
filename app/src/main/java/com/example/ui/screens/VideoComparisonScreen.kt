@@ -58,8 +58,10 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.example.data.local.ProjectEntity
+import com.example.domain.EnhancementResult
 import com.example.domain.ExportInspectionComparison
 import com.example.domain.StudioDestination
+import com.example.domain.ThreeWayComparison
 import com.example.domain.formatBytes
 import com.example.domain.formatTimecode
 import com.example.ui.components.EmptyStatePanel
@@ -87,6 +89,7 @@ fun VideoComparisonScreen(
     originalVideoUri: String? = null,
     exportedFilePath: String? = null,
     exportComparison: ExportInspectionComparison? = null,
+    latestEnhancement: EnhancementResult? = null,
     onNavigate: (StudioDestination) -> Unit
 ) {
     var sortBy by remember { mutableStateOf(CompareSort.OVERALL) }
@@ -100,6 +103,21 @@ fun VideoComparisonScreen(
         }
     }
 
+    val hasExported = !exportedFilePath.isNullOrBlank() && File(exportedFilePath).exists()
+    val hasEnhanced = latestEnhancement != null && File(latestEnhancement.filePath).exists()
+    var compareTargetEnhanced by remember(hasEnhanced, hasExported) { mutableStateOf(hasEnhanced && !hasExported) }
+    val activeRightPath = when {
+        compareTargetEnhanced && hasEnhanced -> latestEnhancement.filePath
+        hasExported -> exportedFilePath
+        hasEnhanced -> latestEnhancement.filePath
+        else -> null
+    }
+    val activeRightLabel = if (activeRightPath != null && activeRightPath == latestEnhancement?.filePath) {
+        "ENHANCED EXPORT"
+    } else {
+        "EDITED EXPORT"
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -108,27 +126,53 @@ fun VideoComparisonScreen(
         item {
             SectionHeader(
                 title = "Video Comparison",
-                subtitle = "Synchronized Original vs Edited playback + multi-take ranking",
+                subtitle = "Synchronized Original vs Edited/Enhanced playback + 3-way verified metrics",
                 icon = Icons.AutoMirrored.Outlined.CompareArrows
             )
         }
 
-        // Phase 3 Synchronized Original vs Edited Dual ExoPlayer + Verified Metric Table
-        if (!originalVideoUri.isNullOrBlank() && !exportedFilePath.isNullOrBlank() && File(exportedFilePath).exists()) {
+        // Toggle between Edited & Enhanced in synchronized dual player when both exist
+        if (hasExported && hasEnhanced) {
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !compareTargetEnhanced,
+                        onClick = { compareTargetEnhanced = false },
+                        label = { Text("Original vs Edited") }
+                    )
+                    FilterChip(
+                        selected = compareTargetEnhanced,
+                        onClick = { compareTargetEnhanced = true },
+                        label = { Text("Original vs Enhanced") }
+                    )
+                }
+            }
+        }
+
+        // Phase 3 / 4 Synchronized Dual ExoPlayer + Verified Metric Table
+        if (!originalVideoUri.isNullOrBlank() && !activeRightPath.isNullOrBlank()) {
             item {
                 SynchronizedComparisonSection(
                     originalUri = originalVideoUri,
-                    exportedPath = exportedFilePath,
-                    comparison = exportComparison
+                    exportedPath = activeRightPath,
+                    rightLabel = activeRightLabel,
+                    comparison = if (activeRightLabel == "EDITED EXPORT") exportComparison else null
                 )
             }
         }
 
-        if (projects.isEmpty() && exportedFilePath.isNullOrBlank()) {
+        // Phase 4 Honest 3-Way Comparison Table (Original vs Edited vs Enhanced)
+        latestEnhancement?.threeWayComparison?.let { threeWay ->
+            item {
+                ThreeWayComparisonCard(threeWay = threeWay)
+            }
+        }
+
+        if (projects.isEmpty() && activeRightPath.isNullOrBlank()) {
             item {
                 EmptyStatePanel(
                     title = "No analyzed videos to compare",
-                    description = "Export an edited MP4 for synchronized Original vs Edited comparison, or analyze two or more takes to rank them side-by-side.",
+                    description = "Export an edited or enhanced MP4 for synchronized comparison, or analyze two or more takes to rank them side-by-side.",
                     actionLabel = "Analyze a Video",
                     onAction = { onNavigate(StudioDestination.ANALYZE) },
                     icon = Icons.AutoMirrored.Outlined.CompareArrows
@@ -256,6 +300,7 @@ fun VideoComparisonScreen(
 private fun SynchronizedComparisonSection(
     originalUri: String,
     exportedPath: String,
+    rightLabel: String,
     comparison: ExportInspectionComparison?
 ) {
     val context = LocalContext.current
@@ -324,7 +369,7 @@ private fun SynchronizedComparisonSection(
                     }
                 }
                 Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("EDITED EXPORT", style = MaterialTheme.typography.labelSmall, color = VerdictEmerald)
+                    Text(rightLabel, style = MaterialTheme.typography.labelSmall, color = VerdictEmerald)
                     Box(modifier = Modifier.fillMaxWidth().height(200.dp).clip(RoundedCornerShape(10.dp)).background(Color.Black)) {
                         AndroidView(
                             factory = { ctx -> PlayerView(ctx).apply { useController = false; player = editPlayer } },
@@ -398,5 +443,105 @@ private fun CompareRow(label: String, orig: String, edit: String) {
         Text(label, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(orig, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
         Text(edit, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun ThreeWayComparisonCard(threeWay: ThreeWayComparison) {
+    StudioCard {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SectionHeader(
+                "3-Way Verified Comparison",
+                "Measured Phase 2 inspector results (Original | Edited | Enhanced)"
+            )
+            FourColRow("Metric", "Original", "Edited", "Enhanced", isHeader = true)
+            FourColRow(
+                "Res",
+                "${threeWay.originalMeta.effectiveWidth}×${threeWay.originalMeta.effectiveHeight}",
+                threeWay.editedMeta?.let { "${it.effectiveWidth}×${it.effectiveHeight}" } ?: "—",
+                "${threeWay.enhancedMeta.effectiveWidth}×${threeWay.enhancedMeta.effectiveHeight}"
+            )
+            FourColRow(
+                "FPS",
+                threeWay.originalMeta.averageFps?.let { "%.1f".format(it) } ?: "N/A",
+                threeWay.editedMeta?.averageFps?.let { "%.1f".format(it) } ?: "—",
+                threeWay.enhancedMeta.averageFps?.let { "%.1f".format(it) } ?: "N/A"
+            )
+            FourColRow(
+                "Size",
+                formatBytes(threeWay.originalMeta.fileSizeBytes),
+                threeWay.editedMeta?.let { formatBytes(it.fileSizeBytes) } ?: "—",
+                formatBytes(threeWay.enhancedMeta.fileSizeBytes)
+            )
+            FourColRow(
+                "Black",
+                "${threeWay.originalMeta.measuredBlackFrames}",
+                threeWay.editedMeta?.measuredBlackFrames?.toString() ?: "—",
+                "${threeWay.enhancedMeta.measuredBlackFrames}"
+            )
+            if (threeWay.originalTemporal != null && threeWay.enhancedTemporal != null) {
+                FourColRow(
+                    "Noise",
+                    "%.2f".format(threeWay.originalTemporal.avgNoiseEstimate),
+                    threeWay.editedTemporal?.let { "%.2f".format(it.avgNoiseEstimate) } ?: "—",
+                    "%.2f".format(threeWay.enhancedTemporal.avgNoiseEstimate)
+                )
+                FourColRow(
+                    "Block",
+                    "%.2f".format(threeWay.originalTemporal.avgBlockiness),
+                    threeWay.editedTemporal?.let { "%.2f".format(it.avgBlockiness) } ?: "—",
+                    "%.2f".format(threeWay.enhancedTemporal.avgBlockiness)
+                )
+                FourColRow(
+                    "Sharp",
+                    "%.1f".format(threeWay.originalTemporal.avgSharpness),
+                    threeWay.editedTemporal?.let { "%.1f".format(it.avgSharpness) } ?: "—",
+                    "%.1f".format(threeWay.enhancedTemporal.avgSharpness)
+                )
+                FourColRow(
+                    "Flicker",
+                    "${threeWay.originalTemporal.flickerEventCount}",
+                    threeWay.editedTemporal?.flickerEventCount?.toString() ?: "—",
+                    "${threeWay.enhancedTemporal.flickerEventCount}"
+                )
+            }
+            Text("Audio Sync: ${threeWay.audioSyncStatus}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+            if (threeWay.measuredImprovements.isNotEmpty()) {
+                HorizontalDivider()
+                threeWay.measuredImprovements.forEach { msg ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = VerdictEmerald, modifier = Modifier.size(15.dp))
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = VerdictEmerald)
+                    }
+                }
+            }
+            if (threeWay.remainingDefects.isNotEmpty()) {
+                threeWay.remainingDefects.forEach { msg ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = VerdictAmber, modifier = Modifier.size(15.dp))
+                        Text(msg, style = MaterialTheme.typography.bodySmall, color = VerdictAmber)
+                    }
+                }
+            }
+            if (threeWay.unverifiedMeasurements.isNotEmpty()) {
+                HorizontalDivider()
+                Text("Unverified / Honest Disclosures", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                threeWay.unverifiedMeasurements.forEach { note ->
+                    Text("• $note", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FourColRow(label: String, c1: String, c2: String, c3: String, isHeader: Boolean = false) {
+    val weight = if (isHeader) FontWeight.SemiBold else FontWeight.Normal
+    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+        Text(label, style = MaterialTheme.typography.labelSmall, fontWeight = weight, modifier = Modifier.weight(0.9f), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(c1, style = MaterialTheme.typography.labelSmall, fontWeight = weight, modifier = Modifier.weight(1f))
+        Text(c2, style = MaterialTheme.typography.labelSmall, fontWeight = weight, modifier = Modifier.weight(1f))
+        Text(c3, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = if (isHeader) MaterialTheme.colorScheme.onSurface else VerdictEmerald, modifier = Modifier.weight(1f))
     }
 }

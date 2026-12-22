@@ -169,6 +169,17 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
         if (uri != null) viewModel.importBackgroundMusic(uri)
     }
 
+    val onnxModelPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val slot = uiState.pendingModelSlot
+        if (uri != null && slot != null) {
+            viewModel.importOnnxModel(slot, uri)
+        } else {
+            viewModel.setPendingModelSlot(null)
+        }
+    }
+
     val launchVideoPicker = {
         videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
     }
@@ -466,6 +477,7 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
                                     originalVideoUri = uiState.selectedVideoUri,
                                     exportedFilePath = uiState.latestExport?.filePath,
                                     exportComparison = uiState.latestComparison,
+                                    latestEnhancement = uiState.latestEnhancement,
                                     onNavigate = viewModel::navigate
                                 )
 
@@ -481,6 +493,15 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
                                     onExportMp4 = viewModel::exportEditedMp4,
                                     onCancelExport = viewModel::cancelExport,
                                     onShareExport = { path -> viewModel.shareFile(path, "video/mp4", "Share Exported MP4") },
+                                    onUpdateEnhancementConfig = viewModel::updateEnhancementConfig,
+                                    onRefreshDeviceProfile = viewModel::refreshDeviceProfile,
+                                    onImportModel = { slot ->
+                                        viewModel.setPendingModelSlot(slot)
+                                        onnxModelPicker.launch(arrayOf("*/*"))
+                                    },
+                                    onRemoveModel = viewModel::removeOnnxModel,
+                                    onEnhanceVideo = viewModel::enhanceVideo,
+                                    onCancelEnhancement = viewModel::cancelEnhancement,
                                     onNavigate = viewModel::navigate
                                 )
 
