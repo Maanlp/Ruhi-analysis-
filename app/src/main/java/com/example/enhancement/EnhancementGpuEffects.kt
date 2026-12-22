@@ -172,7 +172,7 @@ private class SpatialDenoiseDetailProgram(
                 }
               }
 
-              // 3. Multi-scale skin-protected micro-detail enhancement (clamped against halos)
+              // 3. Multi-scale skin-protected micro-detail enhancement (cored against flat-area noise & clamped against halos)
               if (uDetail > 0.01) {
                 vec3 n1 = texture2D(uTexSampler, vTexCoord + vec2(0.0, uTexelSize.y)).rgb;
                 vec3 s1 = texture2D(uTexSampler, vTexCoord - vec2(0.0, uTexelSize.y)).rgb;
@@ -180,8 +180,10 @@ private class SpatialDenoiseDetailProgram(
                 vec3 w1 = texture2D(uTexSampler, vTexCoord - vec2(uTexelSize.x, 0.0)).rgb;
                 vec3 blurFine = (n1 + s1 + e1 + w1) * 0.25;
                 vec3 detail = working - blurFine;
+                // Coring dead-zone prevents amplifying subtle sensor grain in flat shadows/skies
+                float edgeWeight = smoothstep(0.012, 0.045, length(detail));
                 // Stronger detail on hair/fabric/jewellery; gentler on skin to preserve natural pores
-                float safeAmt = uDetail * mix(1.05, 0.35, isSkin * uSkinProtect);
+                float safeAmt = uDetail * edgeWeight * mix(1.05, 0.35, isSkin * uSkinProtect);
                 working = clamp(working + clamp(detail, -0.14, 0.14) * safeAmt, 0.0, 1.0);
               }
 
@@ -192,9 +194,9 @@ private class SpatialDenoiseDetailProgram(
 }
 
 /**
- * Genuine GPU motion-gated temporal denoiser using a persistent previous-frame OpenGL ES FBO.
- * Reduces sensor shimmer, compression flicker, and static noise while strictly disabling blending
- * on moving pixels (hands, blinking, hair, camera pans, scene cuts) to prevent ghosting.
+ * Genuine GPU motion-gated temporal denoiser using a ping-pong pair of offscreen OpenGL ES FBOs.
+ * Reads from the previous-frame texture while writing to a separate texture to avoid GLES 2.0
+ * feedback loops, and disables blending on moving pixels (hands, blinking, hair, pans, cuts).
  */
 @UnstableApi
 class TemporalDenoiseGlEffect(
@@ -214,9 +216,11 @@ private class TemporalDenoiseProgram(
 ) : BaseGlShaderProgram(useHdr, /* inputTexturePoolCapacity= */ 1) {
 
     private var blendProgram: GlProgram? = null
-    private var prevTexId = -1
-    private var prevFboId = -1
+    private val prevTexIds = intArrayOf(-1, -1)
+    private val prevFboIds = intArrayOf(-1, -1)
+    private var readIdx = 0
     private var hasPrevFrame = false
+    private var buffersReady = false
     private var width = 1
     private var height = 1
 
@@ -224,6 +228,7 @@ private class TemporalDenoiseProgram(
         width = inputWidth.coerceAtLeast(1)
         height = inputHeight.coerceAtLeast(1)
         hasPrevFrame = false
+        readIdx = 0
         if (blendProgram == null) {
             blendProgram = GlProgram(VERTEX_SHADER, FRAGMENT_SHADER).apply {
                 setBufferAttribute(
@@ -233,68 +238,95 @@ private class TemporalDenoiseProgram(
                 )
             }
         }
-        allocatePrevBuffer(width, height)
+        allocatePingPongBuffers(width, height)
         return Size(width, height)
     }
 
-    private fun allocatePrevBuffer(w: Int, h: Int) {
+    private fun allocatePingPongBuffers(w: Int, h: Int) {
         releasePrevBuffer()
-        val tex = IntArray(1)
-        GLES20.glGenTextures(1, tex, 0)
-        prevTexId = tex[0]
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, prevTexId)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+        val prevFbo = IntArray(1)
+        GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, prevFbo, 0)
 
-        val fbo = IntArray(1)
-        GLES20.glGenFramebuffers(1, fbo, 0)
-        prevFboId = fbo[0]
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFboId)
-        GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, prevTexId, 0)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glGenTextures(2, prevTexIds, 0)
+        GLES20.glGenFramebuffers(2, prevFboIds, 0)
+
+        var allComplete = true
+        for (i in 0 until 2) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, prevTexIds[i])
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFboIds[i])
+            GLES20.glFramebufferTexture2D(GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0, GLES20.GL_TEXTURE_2D, prevTexIds[i], 0)
+            val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+            if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                allComplete = false
+            }
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFbo[0])
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+
+        if (!allComplete) {
+            releasePrevBuffer()
+        } else {
+            buffersReady = true
+        }
     }
 
     override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
         val p = blendProgram ?: return
         val curFbo = IntArray(1)
+        val curViewport = IntArray(4)
         GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, curFbo, 0)
+        GLES20.glGetIntegerv(GLES20.GL_VIEWPORT, curViewport, 0)
 
+        val readTexId = if (buffersReady && hasPrevFrame) prevTexIds[readIdx] else inputTexId
+        val activeStrength = if (buffersReady && hasPrevFrame) strength * 0.65f else 0f
+
+        // Pass 1: Draw blended frame to Media3's output FBO (reading only from readTexId + inputTexId)
         p.use()
         p.setSamplerTexIdUniform("uCurTex", inputTexId, 0)
-        p.setSamplerTexIdUniform("uPrevTex", if (hasPrevFrame && prevTexId != -1) prevTexId else inputTexId, 1)
-        p.setFloatUniform("uStrength", if (hasPrevFrame) strength * 0.65f else 0f)
+        p.setSamplerTexIdUniform("uPrevTex", readTexId, 1)
+        p.setFloatUniform("uStrength", activeStrength)
         p.bindAttributesAndUniforms()
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
-        // Store the blended frame into our feedback FBO for the next frame
-        if (prevFboId != -1) {
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFboId)
+        // Pass 2: Write updated history into the opposite ping-pong FBO (never samples the write target)
+        if (buffersReady) {
+            val writeIdx = 1 - readIdx
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFboIds[writeIdx])
             GLES20.glViewport(0, 0, width, height)
             p.use()
             p.setSamplerTexIdUniform("uCurTex", inputTexId, 0)
-            p.setSamplerTexIdUniform("uPrevTex", if (hasPrevFrame && prevTexId != -1) prevTexId else inputTexId, 1)
+            p.setSamplerTexIdUniform("uPrevTex", readTexId, 1)
             p.setFloatUniform("uStrength", if (hasPrevFrame) strength * 0.55f else 0f)
             p.bindAttributesAndUniforms()
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, curFbo[0])
+            GLES20.glViewport(curViewport[0], curViewport[1], curViewport[2], curViewport[3])
+            readIdx = writeIdx
             hasPrevFrame = true
         }
     }
 
     private fun releasePrevBuffer() {
-        if (prevFboId != -1) {
-            GLES20.glDeleteFramebuffers(1, intArrayOf(prevFboId), 0)
-            prevFboId = -1
+        for (i in 0 until 2) {
+            if (prevFboIds[i] != -1) {
+                GLES20.glDeleteFramebuffers(1, intArrayOf(prevFboIds[i]), 0)
+                prevFboIds[i] = -1
+            }
+            if (prevTexIds[i] != -1) {
+                GLES20.glDeleteTextures(1, intArrayOf(prevTexIds[i]), 0)
+                prevTexIds[i] = -1
+            }
         }
-        if (prevTexId != -1) {
-            GLES20.glDeleteTextures(1, intArrayOf(prevTexId), 0)
-            prevTexId = -1
-        }
+        readIdx = 0
         hasPrevFrame = false
+        buffersReady = false
     }
 
     override fun release() {

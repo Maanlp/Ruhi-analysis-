@@ -77,6 +77,9 @@ data class InstalledModelStatus(
     val fileSizeBytes: Long = 0L,
     val inputNames: List<String> = emptyList(),
     val outputNames: List<String> = emptyList(),
+    val sha256Hex: String? = null,
+    val inputShapeDesc: String? = null,
+    val outputShapeDesc: String? = null,
     val statusMessage: String
 )
 

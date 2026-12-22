@@ -395,6 +395,7 @@ class RuhiAudioProcessor(
         outBuf.flip()
     }
 
+    @Deprecated("Overrides deprecated member in BaseAudioProcessor")
     override fun onFlush() {
         samplesPerChannelProcessed = 0L
         hpState?.fill(0f)

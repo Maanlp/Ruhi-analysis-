@@ -12,10 +12,22 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Preserve line numbers for crash diagnostics
+-keepattributes SourceFile,LineNumberTable
+-keepattributes Signature,*Annotation*,EnclosingMethod,InnerClasses
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# ONNX Runtime Android JNI & reflection safety (if minifyEnabled is turned on later)
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**
+
+# Media3 / ExoPlayer safety
+-dontwarn androidx.media3.**
+
+# Kotlinx Serialization generated serializers
+-keepattributes *Annotation*, InnerClasses
+-dontnote kotlinx.serialization.AnnotationsKt
+-keepclassmembers class kotlinx.serialization.json.** { *** Companion; }
+-keepclasseswithmembers class kotlinx.serialization.json.** { kotlinx.serialization.KSerializer serializer(...); }
+-keep,includedescriptorclasses class com.example.**$$serializer { *; }
+-keepclassmembers class com.example.** { *** Companion; }
+-keepclasseswithmembers class com.example.** { kotlinx.serialization.KSerializer serializer(...); }

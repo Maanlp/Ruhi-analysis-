@@ -370,7 +370,7 @@ object MotionAwareFrameInterpolator {
             }
             muxer.release()
             muxer = null
-            inputSurface?.release()
+            inputSurface.release()
             inputSurface = null
             encoder.stop()
             encoder.release()

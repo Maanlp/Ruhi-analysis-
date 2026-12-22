@@ -331,7 +331,8 @@ fun SettingsScreen(
                         "• AI Engine: Firebase AI Logic (gemini-4-hydrogen w/ gemini-3.5-flash-lite failover). Zero client-side API keys.\n" +
                             "• Metadata & Frames: Native Android MediaMetadataRetriever, MediaExtractor & MediaCodec (on-device).\n" +
                             "• Audio Analysis: Real PCM amplitude, RMS, peak, clipping & silence detection (up to 60s).\n" +
-                            "• MP4 Export: Lossless MediaMuxer trim/rotate/mute export. Color filters & text overlays are live-previewed non-destructively (pixel burn-in transcoding requires server FFmpeg or Media3 Transformer pipeline).\n" +
+                            "• MP4 Export: Real AndroidX Media3 Transformer GPU/Audio pipeline burns colour grading, sharpness, timed text overlays, multi-segment cuts/speed, and audio DSP into exported MP4 (lossless MediaMuxer remux only when no pixel/audio DSP edits are active).\n" +
+                            "• Enhancement Studio: On-device OpenGL ES 2.0 spatial/temporal denoise, 8×8 deblocking, skin-protected micro-detail, STFT spectral audio denoiser, and classical motion-aware frame interpolation. Optional ONNX neural models require importing a validated .onnx file (no fake weights bundled).\n" +
                             "• Reports: Real local PDF (PdfDocument) and JSON export via system Share Sheet.\n" +
                             "• Storage: Projects & reference images stay private in Room DB on this device. Uploaded videos are read in-place via Android Photo Picker without broad storage permissions.\n" +
                             "• Instagram Insights: Manual import supported; live Graph API sync requires external Meta OAuth credentials.",

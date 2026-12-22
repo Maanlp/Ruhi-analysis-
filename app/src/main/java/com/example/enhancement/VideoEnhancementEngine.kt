@@ -103,8 +103,26 @@ class VideoEnhancementEngine(
             if (profile.thermalThrottled) {
                 thermalWarnings.add("Device thermal state '${profile.thermalStatus}' detected before enhancement.")
             }
-            if (!VideoEditingEngine(context).hasSufficientStorage(48L * 1024L * 1024L)) {
-                throw IllegalStateException("Insufficient storage space (<48 MB free) for safe enhanced MP4 export.")
+            val (estOutW, estOutH) = ColorAndAudioMath.computeOutputDimensions(
+                sourceMeta?.width ?: 1080,
+                sourceMeta?.height ?: 1920,
+                editPlan.exportSettings.copy(resolution = config.targetResolution)
+            )
+            val estFps = if (config.enableFrameInterpolation) config.interpolationTargetFps else (sourceMeta?.averageFps?.toInt() ?: 30)
+            val hasIntermediate = config.enableOnnxSuperRes ||
+                (config.enableFrameInterpolation && config.interpolationTargetFps > (sourceMeta?.averageFps ?: 30.0) + 2.0)
+            val requiredBytes = VideoEditingEngine.estimateRequiredExportBytes(
+                durationMs = (sourceMeta?.durationMs ?: 0L).coerceAtLeast(1000L),
+                width = estOutW,
+                height = estOutH,
+                fps = estFps,
+                bitrateMbps = editPlan.exportSettings.bitrateMbps.takeIf { it > 0f },
+                sourceSizeBytes = sourceMeta?.fileSizeBytes ?: 0L,
+                includeIntermediatePass = hasIntermediate
+            )
+            if (!VideoEditingEngine(context).hasSufficientStorage(requiredBytes)) {
+                val needMb = (requiredBytes / (1024L * 1024L)).coerceAtLeast(1L)
+                throw IllegalStateException("Insufficient storage space (need ~${needMb} MB free) for safe enhanced MP4 export.")
             }
 
             // Explicit guard: NEVER silently fake AI Super-Resolution when model isn't installed

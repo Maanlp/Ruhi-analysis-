@@ -11,6 +11,7 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
+import android.os.Build
 import android.os.StatFs
 import androidx.annotation.OptIn
 import androidx.media3.common.Effect
@@ -152,8 +153,25 @@ class VideoEditingEngine(private val context: Context) {
         onProgress: (String, Float?) -> Unit = { _, _ -> }
     ): Result<ExportResult> {
         val srcDurationMs = sourceMeta?.durationMs ?: 0L
-        if (!hasSufficientStorage((sourceMeta?.fileSizeBytes ?: 16L * 1024L * 1024L).coerceAtLeast(32L * 1024L * 1024L))) {
-            return Result.failure(IllegalStateException("Insufficient storage space to export MP4 safely."))
+        val (estW, estH) = ColorAndAudioMath.computeOutputDimensions(
+            sourceMeta?.width ?: 1080,
+            sourceMeta?.height ?: 1920,
+            editPlan.exportSettings
+        )
+        val estFps = editPlan.exportSettings.fps.targetFps.takeIf { it > 0 }
+            ?: (sourceMeta?.averageFps?.toInt() ?: 30)
+        val requiredBytes = estimateRequiredExportBytes(
+            durationMs = srcDurationMs.coerceAtLeast(1000L),
+            width = estW,
+            height = estH,
+            fps = estFps,
+            bitrateMbps = editPlan.exportSettings.bitrateMbps.takeIf { it > 0f },
+            sourceSizeBytes = sourceMeta?.fileSizeBytes ?: 0L,
+            includeIntermediatePass = false
+        )
+        if (!hasSufficientStorage(requiredBytes)) {
+            val needMb = (requiredBytes / (1024L * 1024L)).coerceAtLeast(1L)
+            return Result.failure(IllegalStateException("Insufficient storage space to export MP4 safely (need ~${needMb} MB free)."))
         }
         val useLossless = ColorAndAudioMath.canUseLosslessRemux(editPlan, srcDurationMs) &&
             !editPlan.audioConfig.silentExport &&
@@ -711,10 +729,12 @@ class VideoEditingEngine(private val context: Context) {
 
                 while (true) {
                     coroutineContext.ensureActive()
-                    val sampleSize = extractor.sampleSize
-                    if (sampleSize < 0) break
-                    if (sampleSize > dstBuf.capacity()) {
-                        dstBuf = ByteBuffer.allocate((sampleSize * 1.25).toInt().coerceAtLeast(bufferSize))
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val sampleSize = extractor.sampleSize
+                        if (sampleSize < 0) break
+                        if (sampleSize > dstBuf.capacity()) {
+                            dstBuf = ByteBuffer.allocate((sampleSize * 1.25).toInt().coerceAtLeast(bufferSize))
+                        }
                     }
 
                     dstBuf.clear()
@@ -905,6 +925,43 @@ class VideoEditingEngine(private val context: Context) {
             } finally {
                 runCatching { doc.close() }
             }
+        }
+    }
+
+    companion object {
+        /**
+         * Estimates safe free storage required for MP4 encoding (including container/audio overhead,
+         * resolution/FPS bitrate scaling, and optional intermediate video pass headroom).
+         */
+        fun estimateRequiredExportBytes(
+            durationMs: Long,
+            width: Int,
+            height: Int,
+            fps: Int,
+            bitrateMbps: Float? = null,
+            sourceSizeBytes: Long = 0L,
+            includeIntermediatePass: Boolean = false
+        ): Long {
+            val safeSec = (durationMs.coerceAtLeast(1000L) / 1000.0)
+            val pixels = width.coerceAtLeast(320).toLong() * height.coerceAtLeast(240).toLong()
+            val safeFps = fps.coerceIn(15, 120)
+            val effectiveMbps = if (bitrateMbps != null && bitrateMbps > 0f) {
+                bitrateMbps.toDouble()
+            } else {
+                val baseMbps = when {
+                    pixels >= 3840L * 2160L * 0.75 -> 38.0
+                    pixels >= 2560L * 1440L * 0.75 -> 22.0
+                    pixels >= 1920L * 1080L * 0.75 -> 12.0
+                    else -> 6.0
+                }
+                if (safeFps >= 50) baseMbps * 1.35 else baseMbps
+            }
+            val rawVideoBytes = (effectiveMbps * 1_000_000.0 / 8.0) * safeSec
+            val audioBytes = (192_000.0 / 8.0) * safeSec
+            val baseEstimate = ((rawVideoBytes + audioBytes) * 1.35).toLong()
+            val multiplier = if (includeIntermediatePass) 2L else 1L
+            val withPass = (baseEstimate * multiplier).coerceAtLeast(sourceSizeBytes.coerceAtLeast(0L))
+            return withPass.coerceAtLeast(32L * 1024L * 1024L)
         }
     }
 }

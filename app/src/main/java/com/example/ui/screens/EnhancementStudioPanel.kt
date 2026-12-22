@@ -360,6 +360,13 @@ internal fun EnhancementStudioPanel(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (valid) VerdictEmerald else MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            status?.sha256Hex?.let { digest ->
+                                Text(
+                                    "SHA-256: ${digest.take(12)}…${digest.takeLast(8)} • ${formatBytes(status.fileSizeBytes)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                         Row {
                             IconButton(
@@ -376,6 +383,12 @@ internal fun EnhancementStudioPanel(
                         }
                     }
                 }
+                HorizontalDivider()
+                Text(
+                    "Model setup: Save a compatible float32 NCHW .onnx file (≤500 MB) to your device and tap the upload icon above. Each imported file is verified with ONNX Runtime and SHA-256 hashed locally; incompatible or corrupt files are rejected automatically. No download URLs or fake weights are bundled.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
 
