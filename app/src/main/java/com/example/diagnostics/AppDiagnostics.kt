@@ -4,21 +4,32 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import com.example.AppCheckDiagnostics
+import com.example.AppCheckInitState
+import com.example.AppCheckVerificationState
 import com.example.BuildConfig
 import com.google.firebase.FirebaseApp
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class RuntimeDiagnostics(
-    val packageName: String,
+    val applicationId: String,
+    val buildVariant: String,
+    val isDebugBuild: Boolean,
     val sha1Fingerprint: String,
     val sha256Fingerprint: String,
     val hasMultipleSigners: Boolean,
     val firebaseProjectId: String,
     val firebaseAppId: String,
-    val buildType: String,
     val appCheckProvider: String,
+    val appCheckInitState: AppCheckInitState,
     val appCheckInitStatus: String,
-    val appCheckIntentTokenProvided: Boolean
+    val appCheckIntentTokenProvided: Boolean,
+    val appCheckVerificationState: AppCheckVerificationState,
+    val appCheckVerificationDetail: String,
+    val lastVerifiedAtMs: Long?,
+    val lastSanitizedError: String?
 )
 
 /**
@@ -73,17 +84,28 @@ fun readRuntimeDiagnostics(context: Context): RuntimeDiagnostics {
     val appId = firebaseApp?.options?.applicationId?.takeIf { it.isNotBlank() } ?: "Not initialized"
 
     return RuntimeDiagnostics(
-        packageName = pkgName,
+        applicationId = pkgName,
+        buildVariant = "${BuildConfig.BUILD_TYPE} (debug=${BuildConfig.DEBUG})",
+        isDebugBuild = BuildConfig.DEBUG,
         sha1Fingerprint = sha1,
         sha256Fingerprint = sha256,
         hasMultipleSigners = multipleSigners,
         firebaseProjectId = projectId,
         firebaseAppId = appId,
-        buildType = "${BuildConfig.BUILD_TYPE} (debug=${BuildConfig.DEBUG})",
         appCheckProvider = AppCheckDiagnostics.providerName,
+        appCheckInitState = AppCheckDiagnostics.initState,
         appCheckInitStatus = AppCheckDiagnostics.initStatus,
-        appCheckIntentTokenProvided = AppCheckDiagnostics.intentTokenProvided
+        appCheckIntentTokenProvided = AppCheckDiagnostics.intentTokenProvided,
+        appCheckVerificationState = AppCheckDiagnostics.verificationState,
+        appCheckVerificationDetail = AppCheckDiagnostics.verificationDetail,
+        lastVerifiedAtMs = AppCheckDiagnostics.lastVerifiedAtMs,
+        lastSanitizedError = AppCheckDiagnostics.lastSanitizedError
     )
+}
+
+fun formatDiagnosticTimestamp(timestampMs: Long?): String {
+    if (timestampMs == null || timestampMs <= 0L) return "Not verified yet"
+    return SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(timestampMs))
 }
 
 private fun computeDigestHex(bytes: ByteArray, algorithm: String): String {

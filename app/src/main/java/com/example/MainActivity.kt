@@ -425,6 +425,7 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
                                     onRuhiNoirToggle = viewModel::setRuhiNoirMode,
                                     onAffiliateToggle = viewModel::setAffiliateMode,
                                     onStartAnalysis = viewModel::startAnalysis,
+                                    onRetryCloudAnalysis = viewModel::retryCloudAnalysis,
                                     onCancelAnalysis = viewModel::cancelAnalysis,
                                     onJumpToIssue = viewModel::jumpToTimestamp,
                                     onToggleGateOverride = viewModel::toggleGateOverride,

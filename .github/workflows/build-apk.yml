@@ -2,18 +2,17 @@ name: Build Android APK & Release
 
 on:
   push:
-    branches: [main]
-
+    branches: ["main"]
   workflow_dispatch:
     inputs:
       build_type:
-        description: "Select APK Build Type"
+        description: "Build variant (release = signed standalone APK using reCAPTCHA Enterprise; debug = managed debug provider)"
+        required: false
+        default: "release"
         type: choice
-        required: true
-        default: debug
         options:
-          - debug
           - release
+          - debug
 
 permissions:
   contents: write
@@ -21,160 +20,248 @@ permissions:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
-
-    env:
-      VARIANT: ${{ inputs.build_type || 'debug' }}
-      APK: Ruhi-Noir-Reel-Intelligence-Pro.apk
-
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+        uses: actions/checkout@v4
 
-      - name: Setup JDK 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: Setup Gradle 9.3.1
-        uses: gradle/actions/setup-gradle@v5
-        with:
-          gradle-version: '9.3.1'
-
-      - name: Prepare Android SDK
-        run: |
-          set -eu
-
-          manager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-
-          "$manager" \
-            "platform-tools" \
-            "platforms;android-36" \
-            "build-tools;36.0.0"
-
-          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
-
-      - name: Check Firebase configuration
+      - name: Resolve build variant
+        id: variant
         env:
-          CONFIG: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          REQUESTED_TYPE: ${{ inputs.build_type }}
+          HAS_RELEASE_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
+          HAS_RELEASE_STORE_PW: ${{ secrets.RELEASE_STORE_PASSWORD != '' }}
+          HAS_RELEASE_KEY_PW: ${{ secrets.RELEASE_KEY_PASSWORD != '' }}
         run: |
-          set -eu
-
-          file="app/google-services.json"
-
-          if [ -n "$CONFIG" ]; then
-            printf '%s' "$CONFIG" > "$file"
-            echo "Firebase configuration restored."
+          HAS_ALL_RELEASE_SECRETS="false"
+          if [ "$HAS_RELEASE_KEYSTORE" = "true" ] && [ "$HAS_RELEASE_STORE_PW" = "true" ] && [ "$HAS_RELEASE_KEY_PW" = "true" ]; then
+            HAS_ALL_RELEASE_SECRETS="true"
           fi
 
-          if [ ! -s "$file" ]; then
-            echo "::error::Add GOOGLE_SERVICES_JSON in GitHub Secrets."
+          if [ -n "$REQUESTED_TYPE" ]; then
+            BUILD_TYPE="$REQUESTED_TYPE"
+          elif [ "$HAS_ALL_RELEASE_SECRETS" = "true" ]; then
+            BUILD_TYPE="release"
+          else
+            BUILD_TYPE="debug"
+            echo "::warning::Release signing secrets are not all configured yet (RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, RELEASE_KEY_PASSWORD). Falling back to debug build. Configure them for standalone reCAPTCHA Enterprise APKs."
+          fi
+
+          if [ "$BUILD_TYPE" = "release" ] && [ "$HAS_ALL_RELEASE_SECRETS" != "true" ]; then
+            echo "::error::Signed release build requires RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, and RELEASE_KEY_PASSWORD GitHub Secrets. Do not use a temporary random keystore because it breaks APK updates and Firebase App Check."
             exit 1
           fi
 
-          python3 -m json.tool "$file" > /dev/null
+          echo "build_type=$BUILD_TYPE" >> "$GITHUB_OUTPUT"
+          echo "Resolved build_type=$BUILD_TYPE"
 
-          echo "Firebase JSON validated successfully."
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
 
-      - name: Build Debug APK
-        if: env.VARIANT == 'debug'
-        env:
-          DEBUG_KEY: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+      - name: Verify pre-installed Android SDK & accept licenses
         run: |
-          set -eu
-          umask 077
-
-          mkdir -p "$HOME/.android"
-
-          if [ -n "$DEBUG_KEY" ]; then
-
-            printf '%s' "$DEBUG_KEY" | base64 -d > debug.keystore
-            echo "Persistent debug keystore restored."
-
-          elif [ ! -s debug.keystore ] && [ -s debug.keystore.base64 ]; then
-
-            base64 -d debug.keystore.base64 > debug.keystore
-
-          elif [ ! -s debug.keystore ]; then
-
-            echo "::warning::Temporary signing key. Set DEBUG_KEYSTORE_BASE64 for repeat installs."
-
-            keytool -genkeypair \
-              -keystore debug.keystore \
-              -alias androiddebugkey \
-              -storepass android \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKMGR="$(command -v sdkmanager || ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | tail -n 1 || true)"
+          if [ -n "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+            "$SDKMGR" "platform-tools" "platforms;android-36" > /dev/null 2>&1 || true
+          else
+            echo "sdkmanager not found; relying on pre-installed SDK components"
           fi
 
-          cp debug.keystore "$HOME/.android/debug.keystore"
+      - name: Install Gradle 9.3.1
+        run: |
+          curl -fsSL https://services.gradle.org/distributions/gradle-9.3.1-bin.zip -o /tmp/gradle-9.3.1.zip
+          unzip -q /tmp/gradle-9.3.1.zip -d /tmp
+          /tmp/gradle-9.3.1/bin/gradle --version
 
-          gradle :app:assembleDebug \
-            --no-daemon \
-            --stacktrace
+      - name: Restore and validate google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          BUILD_TYPE: ${{ steps.variant.outputs.build_type }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            echo "Restored app/google-services.json from GitHub secret."
+          elif [ ! -f app/google-services.json ]; then
+            if [ "$BUILD_TYPE" = "release" ]; then
+              echo "::error::app/google-services.json is missing. Add GOOGLE_SERVICES_JSON in GitHub Repository Secrets before building a release APK."
+              exit 1
+            else
+              echo "::warning::app/google-services.json is missing! Gemini AI features will be unavailable in this debug APK."
+              exit 0
+            fi
+          fi
 
-          cp app/build/outputs/apk/debug/app-debug.apk "$APK"
+          python3 - <<'PYEOF'
+          import json, sys
+          with open("app/google-services.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          project_id = data.get("project_info", {}).get("project_id", "")
+          pkgs = [
+              c.get("client_info", {}).get("android_client_info", {}).get("package_name", "")
+              for c in data.get("client", [])
+          ]
+          expected_project = "gen-lang-client-0841740311"
+          expected_pkg = "com.aistudio.ruhinoir.xkqvmw"
+          if project_id != expected_project:
+              print(f"::error::Firebase project_id mismatch: got '{project_id}', expected '{expected_project}'.")
+              sys.exit(1)
+          if expected_pkg not in pkgs:
+              print(f"::error::Package '{expected_pkg}' not found in google-services.json clients: {pkgs}")
+              sys.exit(1)
+          print(f"Validated google-services.json: project_id={project_id}, package_name={expected_pkg}")
+          PYEOF
 
-          echo "Debug APK built successfully."
+      - name: Ensure reCAPTCHA Enterprise config exists for release builds
+        if: ${{ steps.variant.outputs.build_type == 'release' }}
+        env:
+          FIREBASE_APPLET_CONFIG_XML: ${{ secrets.FIREBASE_APPLET_CONFIG_XML }}
+          RECAPTCHA_SITE_KEY: ${{ secrets.RECAPTCHA_SITE_KEY }}
+        run: |
+          CFG_PATH="app/src/main/res/values/firebase_applet_config.xml"
+          if [ -n "$FIREBASE_APPLET_CONFIG_XML" ]; then
+            mkdir -p "$(dirname "$CFG_PATH")"
+            printf '%s' "$FIREBASE_APPLET_CONFIG_XML" > "$CFG_PATH"
+            echo "Restored $CFG_PATH from FIREBASE_APPLET_CONFIG_XML secret."
+          elif [ -n "$RECAPTCHA_SITE_KEY" ]; then
+            mkdir -p "$(dirname "$CFG_PATH")"
+            cat > "$CFG_PATH" <<XML
+          <?xml version="1.0" encoding="utf-8" standalone="no"?>
+          <resources>
+              <string name="recaptcha_site_key" translatable="false">${RECAPTCHA_SITE_KEY}</string>
+          </resources>
+          XML
+            echo "Generated $CFG_PATH from RECAPTCHA_SITE_KEY secret."
+          fi
 
-      - name: Build and Sign Release APK
-        if: env.VARIANT == 'release'
+          if [ ! -f "$CFG_PATH" ]; then
+            echo "::error::$CFG_PATH is missing. Commit firebase_applet_config.xml or add RECAPTCHA_SITE_KEY (or FIREBASE_APPLET_CONFIG_XML) to GitHub Secrets."
+            exit 1
+          fi
+
+          python3 - <<'PYEOF'
+          import sys, xml.etree.ElementTree as ET
+          tree = ET.parse("app/src/main/res/values/firebase_applet_config.xml")
+          root = tree.getroot()
+          key = ""
+          for elem in root.findall("string"):
+              if elem.attrib.get("name") == "recaptcha_site_key":
+                  key = (elem.text or "").strip()
+          if not key or key == "recaptcha-site-key-pending-publish":
+              print("::error::recaptcha_site_key in firebase_applet_config.xml is blank or placeholder.")
+              sys.exit(1)
+          print("Validated recaptcha_site_key resource is present and non-empty (value hidden).")
+          PYEOF
+
+      - name: Restore persistent keystore & build Signed Release APK
+        if: ${{ steps.variant.outputs.build_type == 'release' }}
+        id: build_release
         env:
           KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
         run: |
-          set -eu
+          KEYSTORE_FILE="$RUNNER_TEMP/ruhi-noir-upload-key.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
 
-          : "${KEYSTORE_BASE64:?Missing RELEASE_KEYSTORE_BASE64}"
-          : "${STORE_PASSWORD:?Missing RELEASE_STORE_PASSWORD}"
-          : "${KEY_PASSWORD:?Missing RELEASE_KEY_PASSWORD}"
-
-          export KEYSTORE_PATH="$GITHUB_WORKSPACE/my-upload-key.jks"
-
-          trap 'rm -f "$KEYSTORE_PATH"' EXIT
-
-          umask 077
-
-          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-
-          gradle :app:assembleRelease \
-            --no-daemon \
-            --stacktrace
-
-          src="app/build/outputs/apk/release/app-release.apk"
-
-          if [ ! -s "$src" ]; then
-            src="app/build/outputs/apk/release/app-release-unsigned.apk"
+          if ! keytool -list -keystore "$KEYSTORE_FILE" -alias upload -storepass "$STORE_PASSWORD" > /dev/null 2>&1; then
+            echo "::error::Release keystore does not contain required alias 'upload' or STORE_PASSWORD is incorrect. app/build.gradle.kts expects keyAlias = \"upload\"."
+            exit 1
           fi
 
-          args=()
+          export KEYSTORE_PATH="$KEYSTORE_FILE"
+          /tmp/gradle-9.3.1/bin/gradle :app:assembleRelease --no-daemon --stacktrace
 
-          if [ -n "$KEY_ALIAS" ]; then
-            args+=(--ks-key-alias "$KEY_ALIAS")
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          OUT_NAME="Ruhi-Noir-Release-Signed.apk"
+          cp "$APK_PATH" "$OUT_NAME"
+          echo "apk_file=$OUT_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare persistent debug keystore & build Debug APK
+        if: ${{ steps.variant.outputs.build_type == 'debug' }}
+        id: build_debug
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
+            echo "Restored persistent debug.keystore from DEBUG_KEYSTORE_BASE64 secret."
+          elif [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+            echo "Restored persistent debug.keystore from repository debug.keystore.base64."
+          elif [ ! -f debug.keystore ]; then
+            echo "::error::No persistent debug keystore found (missing DEBUG_KEYSTORE_BASE64 secret and debug.keystore.base64). Refusing to generate a random temporary key that breaks APK update compatibility."
+            exit 1
           fi
 
-          apksigner sign \
-            --ks "$KEYSTORE_PATH" \
-            "${args[@]}" \
-            --ks-pass env:STORE_PASSWORD \
-            --key-pass env:KEY_PASSWORD \
-            --out "$APK" \
-            "$src"
+          /tmp/gradle-9.3.1/bin/gradle :app:assembleDebug --no-daemon --stacktrace
 
-          echo "Signed Release APK created successfully."
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          OUT_NAME="Ruhi-Noir-Debug.apk"
+          cp "$APK_PATH" "$OUT_NAME"
+          echo "apk_file=$OUT_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Verify APK and Display SHA Fingerprints
-        shell: bash
+      - name: Verify APK signature and extract certificate fingerprints
+        id: sig
         run: |
-          set -euo pipefail
+          APK_FILE="${{ steps.build_release.outputs.apk_file || steps.build_debug.outputs.apk_file }}"
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in ANDROID_HOME/build-tools."
+            exit 1
+          fi
 
-          echo "===================================="
-         
+          CERT_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_FILE")"
+          echo "$CERT_OUT" | grep -E "Verifies|Verified using|Signer #1 certificate (SHA-256|SHA-1|DN)" || true
+
+          SHA256="$(echo "$CERT_OUT" | grep -m1 'Signer #1 certificate SHA-256 digest:' | awk -F': ' '{print $2}' | tr 'a-f' 'A-F' | sed 's/../&:/g;s/:$//')"
+          SHA1="$(echo "$CERT_OUT" | grep -m1 'Signer #1 certificate SHA-1 digest:' | awk -F': ' '{print $2}' | tr 'a-f' 'A-F' | sed 's/../&:/g;s/:$//')"
+
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "sha1=$SHA1" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Ruhi Noir Build Summary"
+            echo "- **Build variant:** \`${{ steps.variant.outputs.build_type }}\`"
+            echo "- **Artifact:** \`$APK_FILE\`"
+            echo "- **Signature verified:** YES (\`apksigner verify\`)"
+            echo "- **SHA-256:** \`$SHA256\`"
+            echo "- **SHA-1:** \`$SHA1\`"
+            if [ "${{ steps.variant.outputs.build_type }}" = "release" ]; then
+              echo "- **App Check provider:** \`RecaptchaEnterpriseProvider\` (standalone, no debug token needed)"
+            else
+              echo "- **App Check provider:** \`DebugAppCheckProvider\` (requires registered debug token on standalone phones)"
+            fi
+            echo "- **Update compatibility note:** Always reuse the same keystore secret. Changing signing keys prevents in-place updates; never wipe user data blindly — back up important exports first."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup temporary keystores
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/ruhi-noir-upload-key.jks" my-upload-key.jks
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ruhi-Noir-APK-${{ steps.variant.outputs.build_type }}
+          path: ${{ steps.build_release.outputs.apk_file || steps.build_debug.outputs.apk_file }}
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "Ruhi Noir — Latest ${{ steps.variant.outputs.build_type }} APK"
+          body: |
+            Automated `${{ steps.variant.outputs.build_type }}` APK build from `main`.
+            - Artifact: `${{ steps.build_release.outputs.apk_file || steps.build_debug.outputs.apk_file }}`
+            - Signature verified via `apksigner verify`
+            - SHA-256: `${{ steps.sig.outputs.sha256 }}`
+          files: ${{ steps.build_release.outputs.apk_file || steps.build_debug.outputs.apk_file }}
+          make_latest: "true"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

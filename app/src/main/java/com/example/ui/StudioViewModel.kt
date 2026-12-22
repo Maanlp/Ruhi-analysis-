@@ -9,6 +9,8 @@ import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.AppCheckDiagnostics
+import com.example.ai.AiErrorClassifier
 import com.example.ai.GeminiAnalysisService
 import com.example.data.local.ProjectEntity
 import com.example.data.local.ReferenceImageEntity
@@ -54,6 +56,8 @@ data class PipelineProgress(
     val isRunning: Boolean = false,
     val currentStage: AnalysisStage = AnalysisStage.VALIDATING,
     val completedStages: Set<AnalysisStage> = emptySet(),
+    val failedStage: AnalysisStage? = null,
+    val localResultsPreserved: Boolean = false,
     val statusDetail: String = "",
     val framesProcessed: Int = 0,
     val framesTotal: Int = 0
@@ -61,6 +65,7 @@ data class PipelineProgress(
 
 data class StudioUiState(
     val currentDestination: StudioDestination = StudioDestination.DASHBOARD,
+    val activeProjectId: String? = null,
     val selectedVideoUri: String? = null,
     val selectedVideoName: String = "",
     val selectedVideoSize: Long = 0L,
@@ -176,6 +181,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val meta = runCatching { inspector.extractMetadata(uri, name, size) }.getOrNull()
                 _uiState.update {
                     it.copy(
+                        activeProjectId = null,
                         selectedVideoUri = uri.toString(),
                         selectedVideoName = name,
                         selectedVideoSize = size,
@@ -184,6 +190,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         audioAnalysis = null,
                         activeReport = null,
                         latestExport = null,
+                        pipeline = PipelineProgress(),
                         editPlan = EditPlan(trimStartMs = 0L, trimEndMs = meta?.durationMs ?: 0L),
                         infoMessage = if (meta != null) "Loaded $name (${meta.effectiveWidth}×${meta.effectiveHeight}, ${meta.orientationLabel})" else "Video validated: $name"
                     )
@@ -203,6 +210,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         cancelAnalysis()
         _uiState.update {
             it.copy(
+                activeProjectId = null,
                 selectedVideoUri = null,
                 selectedVideoName = "",
                 selectedVideoSize = 0L,
@@ -211,6 +219,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 audioAnalysis = null,
                 activeReport = null,
                 latestExport = null,
+                pipeline = PipelineProgress(),
                 editPlan = EditPlan()
             )
         }
@@ -225,6 +234,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val uri = Uri.parse(uriStr)
         val projectId = UUID.randomUUID().toString()
         val currentSettings = settings.value
+        _uiState.update { it.copy(activeProjectId = projectId) }
 
         activeAnalysisJob?.cancel()
         activeAnalysisJob = viewModelScope.launch {
@@ -426,10 +436,226 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Analysis pipeline failed", e)
+                val classified = AiErrorClassifier.classify(e)
+                val failed = _uiState.value.pipeline.currentStage
+                val hasLocal = completed.containsAll(
+                    listOf(
+                        AnalysisStage.VALIDATING,
+                        AnalysisStage.METADATA,
+                        AnalysisStage.EXTRACTING_FRAMES,
+                        AnalysisStage.DETECTING_SCENES,
+                        AnalysisStage.AUDIO
+                    )
+                )
+                if (classified.category == com.example.ai.AiFailureCategory.APP_CHECK) {
+                    AppCheckDiagnostics.lastSanitizedError = classified.sanitizedDetail.ifBlank { classified.userMessage }
+                }
                 _uiState.update {
                     it.copy(
-                        pipeline = PipelineProgress(isRunning = false, completedStages = completed, statusDetail = "Failed"),
-                        errorMessage = formatAiError(e)
+                        pipeline = PipelineProgress(
+                            isRunning = false,
+                            currentStage = failed,
+                            completedStages = completed,
+                            failedStage = failed,
+                            localResultsPreserved = hasLocal,
+                            statusDetail = if (hasLocal) {
+                                "Stopped at stage ${failed.index} (${classified.category.label}). Local analysis results preserved."
+                            } else {
+                                "Failed at stage ${failed.index}: ${classified.category.label}"
+                            }
+                        ),
+                        errorMessage = "${classified.category.label}: ${classified.userMessage}"
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Retries only the cloud AI stages (7-12) using the already-completed local metadata,
+     * extracted frames, CV metrics, and PCM audio results.
+     */
+    fun retryCloudAnalysis() {
+        val st = _uiState.value
+        val uriStr = st.selectedVideoUri
+        val meta = st.currentMetadata
+        val frames = st.extractedFrames
+        val audio = st.audioAnalysis
+        val projectId = st.activeProjectId
+        if (uriStr == null || meta == null || frames.isEmpty() || audio == null || projectId == null) {
+            startAnalysis()
+            return
+        }
+
+        val currentSettings = settings.value
+        val localStages = setOf(
+            AnalysisStage.VALIDATING,
+            AnalysisStage.METADATA,
+            AnalysisStage.EXTRACTING_FRAMES,
+            AnalysisStage.DETECTING_SCENES,
+            AnalysisStage.AUDIO,
+            AnalysisStage.REFERENCES
+        )
+
+        activeAnalysisJob?.cancel()
+        activeAnalysisJob = viewModelScope.launch {
+            val completed = localStages.toMutableSet()
+            fun setStage(stage: AnalysisStage, detail: String) {
+                _uiState.update {
+                    it.copy(
+                        errorMessage = null,
+                        pipeline = PipelineProgress(
+                            isRunning = true,
+                            currentStage = stage,
+                            completedStages = completed.toSet(),
+                            localResultsPreserved = true,
+                            statusDetail = detail
+                        )
+                    )
+                }
+            }
+
+            try {
+                setStage(AnalysisStage.REFERENCES, "Reloading authorized references & reusing local frames...")
+                val geminiCap = minOf(st.analysisMode.maxGeminiFrames, st.processingPreset.maxFrameCap, frames.size)
+                val selectedForGemini = selectFramesForGemini(frames, geminiCap)
+                val geminiBitmaps = withContext(Dispatchers.IO) {
+                    selectedForGemini.mapNotNull { frame ->
+                        inspector.loadBitmapForGemini(frame.filePath, maxSide = 512)?.let { frame to it }
+                    }
+                }
+                val refs = withContext(Dispatchers.IO) {
+                    repository.getReferencesForMode(st.ruhiNoirMode).filter { it.authorized }.take(4)
+                }
+                val refBitmaps = withContext(Dispatchers.IO) {
+                    refs.mapNotNull { ref ->
+                        val bmp = BitmapFactory.decodeFile(ref.localPath) ?: return@mapNotNull null
+                        val scaled = if (maxOf(bmp.width, bmp.height) > 512) {
+                            val r = 512f / maxOf(bmp.width, bmp.height)
+                            val sc = android.graphics.Bitmap.createScaledBitmap(
+                                bmp,
+                                (bmp.width * r).toInt().coerceAtLeast(1),
+                                (bmp.height * r).toInt().coerceAtLeast(1),
+                                true
+                            )
+                            bmp.recycle()
+                            sc
+                        } else bmp
+                        ref.label to scaled
+                    }
+                }
+
+                ensureFirebaseReady()
+                setStage(AnalysisStage.VISUAL_QUALITY, "Retrying multimodal inspection (${geminiBitmaps.size} preserved frames)...")
+                val report = try {
+                    gemini.analyzeVideo(
+                        projectId = projectId,
+                        metadata = meta,
+                        frames = frames,
+                        frameBitmaps = geminiBitmaps,
+                        referenceBitmaps = refBitmaps,
+                        audioResult = audio,
+                        mode = st.analysisMode,
+                        preset = st.processingPreset,
+                        language = st.reportLanguage,
+                        ruhiNoirMode = st.ruhiNoirMode,
+                        affiliateMode = st.affiliateMode,
+                        customWeights = currentSettings.customWeights,
+                        minAcceptableScore = currentSettings.minAcceptableScore,
+                        onStatus = { msg ->
+                            _uiState.update { cur ->
+                                cur.copy(pipeline = cur.pipeline.copy(statusDetail = msg))
+                            }
+                        }
+                    )
+                } finally {
+                    geminiBitmaps.forEach { if (!it.second.isRecycled) it.second.recycle() }
+                    refBitmaps.forEach { if (!it.second.isRecycled) it.second.recycle() }
+                }
+
+                completed.addAll(
+                    listOf(
+                        AnalysisStage.VISUAL_QUALITY,
+                        AnalysisStage.MOTION,
+                        AnalysisStage.HOOK_PACING,
+                        AnalysisStage.SCORING,
+                        AnalysisStage.RECOMMENDATIONS,
+                        AnalysisStage.REPORT
+                    )
+                )
+
+                val reportJson = WeightedScoringEngine.reportToJson(report)
+                repository.saveProject(
+                    ProjectEntity(
+                        id = projectId,
+                        title = meta.displayName,
+                        videoUri = uriStr,
+                        thumbnailPath = frames.firstOrNull()?.filePath,
+                        createdAtMs = report.analyzedAtMillis,
+                        updatedAtMs = report.analyzedAtMillis,
+                        durationMs = meta.durationMs,
+                        resolutionLabel = "${meta.effectiveWidth}×${meta.effectiveHeight}",
+                        fpsLabel = meta.averageFps?.let { "%.1f fps".format(it) } ?: "N/A",
+                        aspectLabel = meta.displayAspectRatio,
+                        analysisMode = st.analysisMode.title,
+                        reportLanguage = st.reportLanguage.label,
+                        originalScore = report.overallWeightedScore,
+                        revisedScore = null,
+                        photorealismScore = report.categoryScores.firstOrNull { it.key == "photorealism" }?.score,
+                        hookScore = report.categoryScores.firstOrNull { it.key == "hook" }?.score,
+                        motionScore = report.categoryScores.firstOrNull { it.key == "motion" }?.score,
+                        identityScore = report.categoryScores.firstOrNull { it.key == "character" }?.score,
+                        retentionScore = report.categoryScores.firstOrNull { it.key == "retention" }?.score,
+                        technicalScore = report.categoryScores.firstOrNull { it.key == "technical" }?.score,
+                        criticalIssueCount = report.criticalGates.count { it.triggered },
+                        verdict = report.verdict.label,
+                        reportJson = reportJson
+                    )
+                )
+
+                _uiState.update {
+                    it.copy(
+                        activeReport = report,
+                        editPlan = buildAutoImprovePlan(report, meta),
+                        pipeline = PipelineProgress(
+                            isRunning = false,
+                            currentStage = AnalysisStage.REPORT,
+                            completedStages = completed,
+                            statusDetail = "Analysis complete (${report.modelUsed})"
+                        ),
+                        infoMessage = "Report saved to Project History • Score ${"%.2f".format(report.overallWeightedScore)} / 10"
+                    )
+                }
+            } catch (e: CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        pipeline = PipelineProgress(
+                            isRunning = false,
+                            completedStages = completed,
+                            localResultsPreserved = true,
+                            statusDetail = "Retry cancelled. Local results preserved."
+                        ),
+                        infoMessage = "Retry cancelled."
+                    )
+                }
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Cloud retry failed", e)
+                val classified = AiErrorClassifier.classify(e)
+                if (classified.category == com.example.ai.AiFailureCategory.APP_CHECK) {
+                    AppCheckDiagnostics.lastSanitizedError = classified.sanitizedDetail.ifBlank { classified.userMessage }
+                }
+                _uiState.update {
+                    it.copy(
+                        pipeline = PipelineProgress(
+                            isRunning = false,
+                            currentStage = AnalysisStage.VISUAL_QUALITY,
+                            completedStages = completed,
+                            failedStage = AnalysisStage.VISUAL_QUALITY,
+                            localResultsPreserved = true,
+                            statusDetail = "Retry failed at stage 7 (${classified.category.label}). Local analysis results preserved."
+                        ),
+                        errorMessage = "${classified.category.label}: ${classified.userMessage}"
                     )
                 }
             }
@@ -662,18 +888,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun formatAiError(e: Exception): String {
-        val msg = e.localizedMessage.orEmpty()
-        val lower = msg.lowercase()
-        return when {
-            "app check" in lower || "403" in lower ->
-                "App Check attestation failed (HTTP 403). Run the app from AI Studio preview/export or register this APK's debug token/SHA in Firebase Console."
-            "quota" in lower || "429" in lower || "resource_exhausted" in lower ->
-                "AI quota or rate limit reached. Please wait a moment or try Economy preset."
-            "google-services.json" in lower || "default firebaseapp is not initialized" in lower ->
-                "Firebase config (app/google-services.json) is missing from this APK. Export the APK directly from AI Studio Settings, or add GOOGLE_SERVICES_JSON in GitHub Actions Secrets and rebuild."
-            msg.isNotBlank() -> msg
-            else -> "Analysis failed. Check network connection and try again."
-        }
+        val classified = AiErrorClassifier.classify(e)
+        return "${classified.category.label}: ${classified.userMessage}"
     }
 
     fun updateVerifiedInsights(transform: (InstagramInsightInput) -> InstagramInsightInput) {

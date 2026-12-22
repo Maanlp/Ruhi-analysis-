@@ -31,6 +31,7 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -90,6 +91,7 @@ fun AnalyzeVideoScreen(
     onRuhiNoirToggle: (Boolean) -> Unit,
     onAffiliateToggle: (Boolean) -> Unit,
     onStartAnalysis: () -> Unit,
+    onRetryCloudAnalysis: () -> Unit,
     onCancelAnalysis: () -> Unit,
     onJumpToIssue: (Long) -> Unit,
     onToggleGateOverride: (String) -> Unit,
@@ -351,28 +353,65 @@ fun AnalyzeVideoScreen(
 
                         AnalysisStage.entries.forEach { stage ->
                             val isDone = stage in uiState.pipeline.completedStages
+                            val isFailed = !uiState.pipeline.isRunning && uiState.pipeline.failedStage == stage
                             val isCurrent = uiState.pipeline.isRunning && uiState.pipeline.currentStage == stage
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (isDone) Icons.Outlined.CheckCircle else Icons.Outlined.Analytics,
+                                    imageVector = when {
+                                        isDone -> Icons.Outlined.CheckCircle
+                                        isFailed -> Icons.Outlined.WarningAmber
+                                        else -> Icons.Outlined.Analytics
+                                    },
                                     contentDescription = null,
                                     tint = when {
                                         isDone -> VerdictEmerald
+                                        isFailed -> VerdictCrimson
                                         isCurrent -> MaterialTheme.colorScheme.primary
                                         else -> MaterialTheme.colorScheme.outline
                                     },
                                     modifier = Modifier.size(15.dp)
                                 )
                                 Text(
-                                    text = "${stage.index}. ${stage.label}",
+                                    text = if (isFailed) "${stage.index}. ${stage.label} (Failed)" else "${stage.index}. ${stage.label}",
                                     style = MaterialTheme.typography.bodySmall.copy(
-                                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal
+                                        fontWeight = if (isCurrent || isFailed) FontWeight.SemiBold else FontWeight.Normal
                                     ),
-                                    color = if (isDone || isCurrent) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = when {
+                                        isFailed -> VerdictCrimson
+                                        isDone || isCurrent -> MaterialTheme.colorScheme.onSurface
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
                                 )
+                            }
+                        }
+
+                        if (!uiState.pipeline.isRunning && uiState.pipeline.failedStage != null && uiState.pipeline.localResultsPreserved) {
+                            Spacer(Modifier.height(4.dp))
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = VerdictAmber.copy(alpha = 0.14f)
+                            ) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        "Completed local metadata, extracted frames (${uiState.extractedFrames.size}), CV scan & audio analysis are saved. You can inspect them in Frames/Audio or retry cloud AI directly.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Button(
+                                        onClick = onRetryCloudAnalysis,
+                                        modifier = Modifier.fillMaxWidth().testTag("retry_analysis_button")
+                                    ) {
+                                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Retry AI Inspection (Keep Local Results)")
+                                    }
+                                }
                             }
                         }
                     }

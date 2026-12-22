@@ -43,7 +43,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.AppCheckInitState
+import com.example.AppCheckVerificationState
 import com.example.data.local.StudioSettings
+import com.example.diagnostics.formatDiagnosticTimestamp
 import com.example.diagnostics.readRuntimeDiagnostics
 import com.example.domain.ProcessingPreset
 import com.example.domain.QualityCategory
@@ -68,9 +71,10 @@ fun SettingsScreen(
 
     var copiedField by remember { mutableStateOf<String?>(null) }
     var verifyingAppCheck by remember { mutableStateOf(false) }
-    var verifyLabel by remember { mutableStateOf<String?>(null) }
-    var verifyDetail by remember { mutableStateOf<String?>(null) }
-    var verifyPassed by remember { mutableStateOf<Boolean?>(null) }
+    var verificationState by remember { mutableStateOf(diagnostics.appCheckVerificationState) }
+    var verificationDetail by remember { mutableStateOf(diagnostics.appCheckVerificationDetail) }
+    var lastVerifiedAtMs by remember { mutableStateOf(diagnostics.lastVerifiedAtMs) }
+    var sanitizedError by remember { mutableStateOf(diagnostics.lastSanitizedError) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -197,28 +201,16 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     SectionHeader(
-                        title = "Developer Diagnostics",
-                        subtitle = "Actual installed signing cert & Firebase status (no secrets/tokens exposed)",
+                        title = "App Check & Runtime Diagnostics",
+                        subtitle = "Actual signing cert & Firebase status (no tokens, keys or secrets exposed)",
                         icon = Icons.Outlined.BugReport
                     )
 
-                    DiagnosticRow(label = "Android Package Name", value = diagnostics.packageName)
-                    DiagnosticRow(label = "Current Build Type", value = diagnostics.buildType)
+                    DiagnosticRow(label = "Build Variant", value = diagnostics.buildVariant)
+                    DiagnosticRow(label = "Application ID", value = diagnostics.applicationId)
                     DiagnosticRow(label = "Firebase Project ID", value = diagnostics.firebaseProjectId)
                     DiagnosticRow(label = "Firebase App ID", value = diagnostics.firebaseAppId)
-
-                    DiagnosticCopyRow(
-                        label = "Signing Certificate SHA-1",
-                        value = diagnostics.sha1Fingerprint,
-                        isCopied = copiedField == "SHA-1",
-                        testTag = "copy_sha1_btn",
-                        onCopy = {
-                            if (diagnostics.sha1Fingerprint != "Unavailable") {
-                                clipboard.setText(AnnotatedString(diagnostics.sha1Fingerprint))
-                                copiedField = "SHA-1"
-                            }
-                        }
-                    )
+                    DiagnosticRow(label = "Active App Check Provider", value = diagnostics.appCheckProvider)
 
                     DiagnosticCopyRow(
                         label = "Signing Certificate SHA-256",
@@ -233,6 +225,19 @@ fun SettingsScreen(
                         }
                     )
 
+                    DiagnosticCopyRow(
+                        label = "Signing Certificate SHA-1",
+                        value = diagnostics.sha1Fingerprint,
+                        isCopied = copiedField == "SHA-1",
+                        testTag = "copy_sha1_btn",
+                        onCopy = {
+                            if (diagnostics.sha1Fingerprint != "Unavailable") {
+                                clipboard.setText(AnnotatedString(diagnostics.sha1Fingerprint))
+                                copiedField = "SHA-1"
+                            }
+                        }
+                    )
+
                     if (diagnostics.hasMultipleSigners) {
                         Text(
                             "Multiple APK signers detected; showing primary certificate.",
@@ -241,27 +246,63 @@ fun SettingsScreen(
                         )
                     }
 
-                    DiagnosticRow(
-                        label = "App Check Provider",
-                        value = diagnostics.appCheckProvider
+                    // Clearly distinguish Initialization Status from Server Attestation Status
+                    val initColor = when (diagnostics.appCheckInitState) {
+                        AppCheckInitState.INITIALIZED -> VerdictEmerald
+                        AppCheckInitState.PENDING -> VerdictAmber
+                        AppCheckInitState.NOT_CONFIGURED, AppCheckInitState.FAILED -> VerdictCrimson
+                    }
+                    DiagnosticStatusRow(
+                        label = "Initialization Status (Local Setup Only)",
+                        badge = diagnostics.appCheckInitState.label,
+                        detail = diagnostics.appCheckInitStatus,
+                        accent = initColor
                     )
-                    DiagnosticRow(
-                        label = "App Check Init Status",
-                        value = diagnostics.appCheckInitStatus
+
+                    val verifyColor = when (verificationState) {
+                        AppCheckVerificationState.VERIFIED -> VerdictEmerald
+                        AppCheckVerificationState.NOT_VERIFIED, AppCheckVerificationState.VERIFYING -> VerdictAmber
+                        AppCheckVerificationState.REJECTED_APP_CHECK, AppCheckVerificationState.FAILED -> VerdictCrimson
+                    }
+                    DiagnosticStatusRow(
+                        label = "Verification Status (Server Attestation)",
+                        badge = verificationState.label,
+                        detail = verificationDetail.ifBlank {
+                            "Local initialization does not confirm server acceptance. Tap 'Verify App Check Status' below."
+                        },
+                        accent = verifyColor
                     )
+
                     DiagnosticRow(
-                        label = "Launch Intent Debug Token",
-                        value = if (diagnostics.appCheckIntentTokenProvided) "Provided" else "Not provided"
+                        label = "Last Verification Time",
+                        value = formatDiagnosticTimestamp(lastVerifiedAtMs)
                     )
+
+                    if (!sanitizedError.isNullOrBlank()) {
+                        DiagnosticRow(
+                            label = "Sanitized Error Details",
+                            value = sanitizedError.orEmpty()
+                        )
+                    }
+
+                    if (diagnostics.isDebugBuild) {
+                        DiagnosticRow(
+                            label = "Debug Build Notice",
+                            value = "Launch intent token: ${if (diagnostics.appCheckIntentTokenProvided) "Provided" else "Not provided"}. " +
+                                "The installed Firebase App Check Debug SDK (20.0.0) provides no official public API to read the active debug registration secret, so none is extracted or embedded. Use the signed release APK (reCAPTCHA Enterprise) for standalone phone use."
+                        )
+                    }
 
                     OutlinedButton(
                         onClick = {
                             verifyingAppCheck = true
-                            verifyAppCheckStatus(context, forceRefresh = true) { ok, label, detail ->
+                            verificationState = AppCheckVerificationState.VERIFYING
+                            verifyAppCheckStatus(context, forceRefresh = true) { state, detail, checkedAt, safeErr ->
                                 verifyingAppCheck = false
-                                verifyPassed = ok
-                                verifyLabel = label
-                                verifyDetail = detail
+                                verificationState = state
+                                verificationDetail = detail
+                                lastVerifiedAtMs = checkedAt
+                                sanitizedError = safeErr
                             }
                         },
                         enabled = !verifyingAppCheck,
@@ -270,46 +311,11 @@ fun SettingsScreen(
                         if (verifyingAppCheck) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(8.dp))
-                            Text("Verifying App Check...")
+                            Text("Verifying Server Attestation...")
                         } else {
                             Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Verify App Check Status")
-                        }
-                    }
-
-                    if (verifyLabel != null) {
-                        val accent = if (verifyPassed == true) VerdictEmerald else VerdictCrimson
-                        Surface(
-                            shape = MaterialTheme.shapes.medium,
-                            color = accent.copy(alpha = 0.14f)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(10.dp),
-                                verticalAlignment = Alignment.Top,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (verifyPassed == true) Icons.Outlined.VerifiedUser else Icons.Outlined.BugReport,
-                                    contentDescription = null,
-                                    tint = accent,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = "App Check Verification: $verifyLabel",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = accent
-                                    )
-                                    if (!verifyDetail.isNullOrBlank()) {
-                                        Text(
-                                            text = verifyDetail.orEmpty(),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -353,6 +359,48 @@ private fun DiagnosticRow(label: String, value: String) {
             Text(
                 text = value,
                 style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticStatusRow(
+    label: String,
+    badge: String,
+    detail: String,
+    accent: androidx.compose.ui.graphics.Color
+) {
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = accent.copy(alpha = 0.12f)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = label.uppercase(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = badge,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = accent,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Text(
+                text = detail,
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface
             )
         }

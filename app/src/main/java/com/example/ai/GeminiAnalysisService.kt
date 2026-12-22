@@ -22,12 +22,10 @@ import com.example.domain.VideoTechnicalMetadata
 import com.example.domain.WeightedScoringEngine
 import com.example.domain.formatTimecode
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
@@ -40,17 +38,12 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 private const val TAG = "GeminiAnalysisService"
+// Supported models configured per Firebase AI Logic platform contract:
+// Primary: gemini-4-hydrogen (ThinkingLevel.LOW); Fallback: gemini-3.5-flash-lite (ThinkingLevel.MINIMAL)
 private const val PRIMARY_MODEL = "gemini-4-hydrogen"
 private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
-
-private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
-private val TRANSIENT_PHRASES = listOf(
-    "unavailable", "overloaded", "high demand", "resource exhausted",
-    "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded"
-)
 
 class GeminiAnalysisService {
 
@@ -167,7 +160,7 @@ class GeminiAnalysisService {
     }
 
     private fun buildModel(modelName: String, level: ThinkingLevel, withSchema: Boolean): GenerativeModel =
-        Firebase.ai.generativeModel(
+        Firebase.ai(app = FirebaseApp.getInstance()).generativeModel(
             modelName = modelName,
             systemInstruction = systemPrompt(),
             generationConfig = generationConfig {
@@ -185,15 +178,7 @@ class GeminiAnalysisService {
     private val expertTextModel by lazy { buildModel(PRIMARY_MODEL, ThinkingLevel.LOW, false) }
     private val fastTextModel by lazy { buildModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL, false) }
 
-    private fun isTransient(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val msg = e.message.orEmpty().lowercase()
-            if ("app check" in msg || NON_TRANSIENT_HTTP_REGEX.containsMatchIn(msg)) return false
-            return TRANSIENT_HTTP_REGEX.containsMatchIn(msg) || TRANSIENT_PHRASES.any { it in msg }
-        }
-        return false
-    }
+    private fun isTransient(e: Exception): Boolean = AiErrorClassifier.classify(e).isTransient
 
     private suspend fun runStreamWithFailover(
         preferFastOnly: Boolean,
