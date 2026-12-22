@@ -29,6 +29,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -324,6 +329,25 @@ fun VideoPlayerBox(
     seekToMs: Long? = null,
     editPlan: EditPlan? = null
 ) {
+    var playbackError by remember(uriString) { mutableStateOf<String?>(null) }
+    var lastAppliedSeekMs by remember(uriString) { mutableStateOf<Long?>(null) }
+    var isPrepared by remember(uriString) { mutableStateOf(false) }
+    var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
+
+    DisposableEffect(uriString) {
+        onDispose {
+            videoViewRef?.let { vv ->
+                runCatching {
+                    vv.setOnPreparedListener(null)
+                    vv.setOnErrorListener(null)
+                    vv.stopPlayback()
+                }
+            }
+            videoViewRef = null
+            isPrepared = false
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -336,21 +360,44 @@ fun VideoPlayerBox(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 VideoView(ctx).apply {
+                    videoViewRef = this
+                    tag = uriString
                     val controller = MediaController(ctx)
                     controller.setAnchorView(this)
                     setMediaController(controller)
-                    setVideoURI(Uri.parse(uriString))
                     setOnPreparedListener { mp ->
                         mp.isLooping = true
-                        if (seekToMs != null && seekToMs > 0L) seekTo(seekToMs.toInt())
+                        isPrepared = true
+                        playbackError = null
+                        if (seekToMs != null && seekToMs > 0L) {
+                            seekTo(seekToMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+                            lastAppliedSeekMs = seekToMs
+                        }
                         start()
                     }
+                    setOnErrorListener { _, what, extra ->
+                        isPrepared = false
+                        playbackError = "Preview unavailable (media error $what/$extra)."
+                        true
+                    }
+                    runCatching { setVideoURI(Uri.parse(uriString)) }
+                        .onFailure { playbackError = "Unable to open video URI for preview." }
                 }
             },
             update = { vv ->
+                videoViewRef = vv
                 if (vv.tag != uriString) {
                     vv.tag = uriString
-                    vv.setVideoURI(Uri.parse(uriString))
+                    isPrepared = false
+                    playbackError = null
+                    lastAppliedSeekMs = null
+                    runCatching { vv.setVideoURI(Uri.parse(uriString)) }
+                        .onFailure { playbackError = "Unable to open video URI for preview." }
+                } else if (isPrepared && seekToMs != null && seekToMs != lastAppliedSeekMs) {
+                    lastAppliedSeekMs = seekToMs
+                    runCatching {
+                        vv.seekTo(seekToMs.coerceAtLeast(0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+                    }
                 }
                 if (editPlan != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                     val cm = ColorMatrix().apply {
@@ -380,6 +427,24 @@ fun VideoPlayerBox(
             }
         )
 
+        val err = playbackError
+        if (err != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.78f))
+                    .padding(16.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = err,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White,
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+
         // Safe zone guide overlay for Instagram Reels
         if (editPlan?.showSafeZones == true) {
             Box(
@@ -402,14 +467,15 @@ fun VideoPlayerBox(
         }
 
         // Live non-destructive text overlay preview
-        if (!editPlan?.textOverlay.isNullOrBlank()) {
-            val align = when (editPlan?.textOverlayPosition) {
+        val plan = editPlan
+        if (plan != null && plan.textOverlay.isNotBlank()) {
+            val align = when (plan.textOverlayPosition) {
                 "Center" -> Alignment.Center
                 "Bottom-Safe" -> Alignment.BottomCenter
                 else -> Alignment.TopCenter
             }
             Text(
-                text = editPlan?.textOverlay.orEmpty(),
+                text = plan.textOverlay,
                 style = MaterialTheme.typography.titleMedium,
                 color = Color.White,
                 modifier = Modifier

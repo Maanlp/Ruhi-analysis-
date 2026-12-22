@@ -51,6 +51,7 @@ fun EditingStudioScreen(
     onUpdateEditPlan: ((EditPlan) -> EditPlan) -> Unit,
     onAutoImprove: () -> Unit,
     onExportMp4: () -> Unit,
+    onCancelExport: () -> Unit,
     onShareExport: (String) -> Unit
 ) {
     val uri = uiState.selectedVideoUri
@@ -203,9 +204,25 @@ fun EditingStudioScreen(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SectionHeader("MP4 Export Engine", "Original resolution & frame rate preserved by default")
                     if (uiState.isExporting) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                            Text(uiState.exportProgressText.ifBlank { "Exporting MP4..." }, style = MaterialTheme.typography.bodySmall)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                Text(uiState.exportProgressText.ifBlank { "Exporting MP4..." }, style = MaterialTheme.typography.bodySmall)
+                            }
+                            OutlinedButton(
+                                onClick = onCancelExport,
+                                modifier = Modifier.testTag("cancel_export_btn")
+                            ) {
+                                Text("Cancel")
+                            }
                         }
                     } else {
                         Button(

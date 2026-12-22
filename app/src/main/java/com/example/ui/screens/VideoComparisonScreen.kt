@@ -60,6 +60,7 @@ private enum class CompareSort(val label: String) {
 @Composable
 fun VideoComparisonScreen(
     projects: List<ProjectEntity>,
+    minAcceptableScore: Double = 9.5,
     onNavigate: (StudioDestination) -> Unit
 ) {
     var sortBy by remember { mutableStateOf(CompareSort.OVERALL) }
@@ -204,7 +205,7 @@ fun VideoComparisonScreen(
                     Text(
                         proj.verdict,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (proj.originalScore >= 9.5 && proj.criticalIssueCount == 0) VerdictEmerald else VerdictAmber
+                        color = if (proj.originalScore >= minAcceptableScore && proj.criticalIssueCount == 0) VerdictEmerald else VerdictAmber
                     )
                 }
             }

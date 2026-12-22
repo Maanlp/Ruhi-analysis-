@@ -58,6 +58,7 @@ import java.util.Locale
 @Composable
 fun ProjectHistoryScreen(
     projects: List<ProjectEntity>,
+    minAcceptableScore: Double = 9.5,
     onDeleteProject: (ProjectEntity) -> Unit,
     onClearAllData: () -> Unit,
     onNavigate: (StudioDestination) -> Unit
@@ -162,7 +163,7 @@ fun ProjectHistoryScreen(
                             Text(
                                 "${proj.resolutionLabel} • ${formatTimecode(proj.durationMs)} • ${proj.verdict}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (proj.originalScore >= 9.5 && proj.criticalIssueCount == 0) VerdictEmerald else VerdictAmber,
+                                color = if (proj.originalScore >= minAcceptableScore && proj.criticalIssueCount == 0) VerdictEmerald else VerdictAmber,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )

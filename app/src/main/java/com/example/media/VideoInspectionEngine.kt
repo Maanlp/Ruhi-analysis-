@@ -16,6 +16,7 @@ import com.example.domain.AudioSegment
 import com.example.domain.ExtractedFrame
 import com.example.domain.SamplingOption
 import com.example.domain.VideoTechnicalMetadata
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -329,13 +330,27 @@ class VideoInspectionEngine(private val context: Context) {
                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC
             }
 
+            val targetLongSide = 720
+            val estLongSide = maxOf(metadata.width, metadata.height)
+            val (scaledW, scaledH) = if (estLongSide > targetLongSide && metadata.width > 0 && metadata.height > 0) {
+                val r = targetLongSide.toFloat() / estLongSide.toFloat()
+                (metadata.width * r).roundToInt().coerceAtLeast(1) to (metadata.height * r).roundToInt().coerceAtLeast(1)
+            } else {
+                0 to 0
+            }
+
             uniqueTimestamps.forEachIndexed { idx, tsMs ->
                 coroutineContext.ensureActive()
-                val rawBmp = retriever.getFrameAtTime(tsMs * 1000L, option)
-                    ?: retriever.getFrameAtTime(tsMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
-                    ?: return@forEachIndexed
+                val rawBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && scaledW > 0 && scaledH > 0) {
+                    retriever.getScaledFrameAtTime(tsMs * 1000L, option, scaledW, scaledH)
+                        ?: retriever.getFrameAtTime(tsMs * 1000L, option)
+                        ?: retriever.getFrameAtTime(tsMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                } else {
+                    retriever.getFrameAtTime(tsMs * 1000L, option)
+                        ?: retriever.getFrameAtTime(tsMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                } ?: return@forEachIndexed
 
-                // Measure CV stats on a small fast analysis copy (160px max side)
+                // Measure CV stats on a small fast analysis copy (64x64 grid)
                 val cvMetrics = analyzeBitmapMetrics(rawBmp, prevSampledGray)
                 prevSampledGray = cvMetrics.grayGrid
 
@@ -395,6 +410,20 @@ class VideoInspectionEngine(private val context: Context) {
         FrameExtractionResult(extracted, updatedMeta)
     }
 
+    suspend fun readMediaDurationMs(uri: Uri): Long = withContext(Dispatchers.IO) {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            0L
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
     suspend fun analyzeAudio(uri: Uri, durationMs: Long, hasAudioHint: Boolean): AudioAnalysisResult =
         withContext(Dispatchers.IO) {
             if (!hasAudioHint) {
@@ -409,6 +438,7 @@ class VideoInspectionEngine(private val context: Context) {
                     measurementNote = "No audio track detected in container."
                 )
             }
+            val effectiveDurationMs = if (durationMs > 0L) durationMs else readMediaDurationMs(uri)
 
             val extractor = MediaExtractor()
             var codec: MediaCodec? = null
@@ -455,23 +485,31 @@ class VideoInspectionEngine(private val context: Context) {
                 val bucketPeak = FloatArray(barBuckets)
                 val silenceSegments = mutableListOf<AudioSegment>()
                 var silenceStartMs: Long? = null
-                val maxDecodeMs = minOf(durationMs.coerceAtLeast(1000L), 60_000L)
+                val maxDecodeMs = minOf(effectiveDurationMs.coerceAtLeast(1000L), 60_000L)
                 var processedEndUs = 0L
+                var stallTicks = 0
+                val maxStallTicks = 250
 
-                while (!sawOutputEOS && processedEndUs < maxDecodeMs * 1000L) {
+                while (!sawOutputEOS && processedEndUs < maxDecodeMs * 1000L && stallTicks < maxStallTicks) {
                     coroutineContext.ensureActive()
+                    var madeProgress = false
                     if (!sawInputEOS) {
                         val inIdx = codec.dequeueInputBuffer(5000L)
                         if (inIdx >= 0) {
-                            val inBuf = codec.getInputBuffer(inIdx) ?: continue
-                            val sampleSize = extractor.readSampleData(inBuf, 0)
-                            if (sampleSize < 0) {
-                                codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                                sawInputEOS = true
+                            val inBuf = codec.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                val sampleSize = extractor.readSampleData(inBuf, 0)
+                                if (sampleSize < 0) {
+                                    codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                    sawInputEOS = true
+                                } else {
+                                    val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
+                                    codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
+                                    extractor.advance()
+                                }
+                                madeProgress = true
                             } else {
-                                val ptsUs = extractor.sampleTime
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
-                                extractor.advance()
+                                codec.queueInputBuffer(inIdx, 0, 0, 0, 0)
                             }
                         }
                     }
@@ -519,12 +557,15 @@ class VideoInspectionEngine(private val context: Context) {
                             }
                         }
                         codec.releaseOutputBuffer(outIdx, false)
+                        madeProgress = true
                         if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             sawOutputEOS = true
                         }
                     } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && sawInputEOS) {
-                        break
+                        stallTicks += 5
+                        if (stallTicks >= maxStallTicks) break
                     }
+                    stallTicks = if (madeProgress) 0 else stallTicks + 1
                 }
 
                 silenceStartMs?.let { sStart ->
@@ -555,18 +596,20 @@ class VideoInspectionEngine(private val context: Context) {
 
                 AudioAnalysisResult(
                     hasAudio = true,
-                    durationMs = durationMs,
+                    durationMs = effectiveDurationMs,
                     peakDbfs = peakDb,
                     rmsDbfs = rmsDb,
                     clippingPct = clipPct,
                     silenceSegments = silenceSegments.take(12),
                     waveformBars = bucketPeak.toList(),
-                    measurementNote = if (durationMs > 60_000L) {
+                    measurementNote = if (effectiveDurationMs > 60_000L) {
                         "Measured first 60s PCM audio via Android MediaCodec."
                     } else {
                         "Measured full PCM audio track via Android MediaCodec."
                     }
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 AudioAnalysisResult(
                     hasAudio = true,
@@ -585,7 +628,25 @@ class VideoInspectionEngine(private val context: Context) {
         }
 
     fun loadBitmapForGemini(filePath: String, maxSide: Int = 512): Bitmap? {
-        val orig = BitmapFactory.decodeFile(filePath) ?: return null
+        val file = File(filePath)
+        if (!file.exists() || !file.canRead() || file.length() <= 0L) return null
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(filePath, boundsOpts)
+        val rawW = boundsOpts.outWidth
+        val rawH = boundsOpts.outHeight
+        if (rawW <= 0 || rawH <= 0) return null
+
+        var sampleSize = 1
+        val maxDim = maxOf(rawW, rawH)
+        while ((maxDim / sampleSize) > maxSide * 2) {
+            sampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val orig = BitmapFactory.decodeFile(filePath, decodeOpts) ?: return null
         val scaled = scaleBitmapMaxSide(orig, maxSide)
         if (scaled !== orig) orig.recycle()
         return scaled

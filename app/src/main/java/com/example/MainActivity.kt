@@ -454,6 +454,7 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
 
                                 StudioDestination.COMPARE -> VideoComparisonScreen(
                                     projects = projects,
+                                    minAcceptableScore = settings.minAcceptableScore,
                                     onNavigate = viewModel::navigate
                                 )
 
@@ -463,6 +464,7 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
                                     onUpdateEditPlan = viewModel::updateEditPlan,
                                     onAutoImprove = viewModel::applyAutoImprovePlan,
                                     onExportMp4 = viewModel::exportEditedMp4,
+                                    onCancelExport = viewModel::cancelExport,
                                     onShareExport = { path -> viewModel.shareFile(path, "video/mp4", "Share Exported MP4") }
                                 )
 
@@ -486,6 +488,7 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
 
                                 StudioDestination.HISTORY -> ProjectHistoryScreen(
                                     projects = projects,
+                                    minAcceptableScore = settings.minAcceptableScore,
                                     onDeleteProject = viewModel::deleteProject,
                                     onClearAllData = viewModel::clearAllLocalData,
                                     onNavigate = viewModel::navigate

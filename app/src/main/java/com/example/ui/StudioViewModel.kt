@@ -128,6 +128,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
 
     private var activeAnalysisJob: Job? = null
+    private var exportJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -176,9 +177,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun onVideoSelected(uri: Uri) {
         viewModelScope.launch {
             _uiState.update { it.copy(validationError = null, errorMessage = null, infoMessage = "Validating selected video...") }
-            val result = withContext(Dispatchers.IO) { inspector.validateVideoUri(uri) }
+            runCatching {
+                appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val result = try {
+                withContext(Dispatchers.IO) { inspector.validateVideoUri(uri) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SecurityException) {
+                Result.failure(SecurityException("Permission denied for selected video. Pick it again using the photo picker.", e))
+            }
             result.onSuccess { (name, size) ->
-                val meta = runCatching { inspector.extractMetadata(uri, name, size) }.getOrNull()
+                val meta = try {
+                    inspector.extractMetadata(uri, name, size)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Metadata extraction failed for $name", e)
+                    null
+                }
                 _uiState.update {
                     it.copy(
                         activeProjectId = null,
@@ -208,6 +225,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearSelectedVideo() {
         cancelAnalysis()
+        cancelExport()
         _uiState.update {
             it.copy(
                 activeProjectId = null,
@@ -332,14 +350,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 val refBitmaps = withContext(Dispatchers.IO) {
                     refs.mapNotNull { ref ->
-                        val bmp = BitmapFactory.decodeFile(ref.localPath) ?: return@mapNotNull null
-                        val scaled = if (maxOf(bmp.width, bmp.height) > 512) {
-                            val r = 512f / maxOf(bmp.width, bmp.height)
-                            val sc = android.graphics.Bitmap.createScaledBitmap(bmp, (bmp.width * r).toInt().coerceAtLeast(1), (bmp.height * r).toInt().coerceAtLeast(1), true)
-                            bmp.recycle()
-                            sc
-                        } else bmp
-                        ref.label to scaled
+                        inspector.loadBitmapForGemini(ref.localPath, maxSide = 512)?.let { ref.label to it }
                     }
                 }
                 completed.add(AnalysisStage.REFERENCES)
@@ -529,19 +540,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 val refBitmaps = withContext(Dispatchers.IO) {
                     refs.mapNotNull { ref ->
-                        val bmp = BitmapFactory.decodeFile(ref.localPath) ?: return@mapNotNull null
-                        val scaled = if (maxOf(bmp.width, bmp.height) > 512) {
-                            val r = 512f / maxOf(bmp.width, bmp.height)
-                            val sc = android.graphics.Bitmap.createScaledBitmap(
-                                bmp,
-                                (bmp.width * r).toInt().coerceAtLeast(1),
-                                (bmp.height * r).toInt().coerceAtLeast(1),
-                                true
-                            )
-                            bmp.recycle()
-                            sc
-                        } else bmp
-                        ref.label to scaled
+                        inspector.loadBitmapForGemini(ref.localPath, maxSide = 512)?.let { ref.label to it }
                     }
                 }
 
@@ -734,38 +733,59 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(errorMessage = "Load a video before exporting.") }
             return
         }
-        viewModelScope.launch {
+        exportJob?.cancel()
+        exportJob = viewModelScope.launch {
             _uiState.update { it.copy(isExporting = true, exportProgressText = "Starting export...", errorMessage = null) }
-            val result = editor.exportTrimmedMp4(
-                sourceUri = Uri.parse(uriStr),
-                projectName = st.selectedVideoName.substringBeforeLast("."),
-                editPlan = st.editPlan,
-                onProgress = { msg -> _uiState.update { it.copy(exportProgressText = msg) } }
-            )
-            result.onSuccess { export ->
+            try {
+                val result = editor.exportTrimmedMp4(
+                    sourceUri = Uri.parse(uriStr),
+                    projectName = st.selectedVideoName.substringBeforeLast("."),
+                    editPlan = st.editPlan,
+                    onProgress = { msg -> _uiState.update { it.copy(exportProgressText = msg) } }
+                )
+                result.onSuccess { export ->
+                    _uiState.update {
+                        it.copy(
+                            isExporting = false,
+                            exportProgressText = "",
+                            latestExport = export,
+                            infoMessage = "Export verified: ${export.fileName}"
+                        )
+                    }
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    _uiState.update {
+                        it.copy(
+                            isExporting = false,
+                            exportProgressText = "",
+                            errorMessage = "Export failed: ${err.localizedMessage ?: "Unknown codec error"}"
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
                 _uiState.update {
                     it.copy(
                         isExporting = false,
                         exportProgressText = "",
-                        latestExport = export,
-                        infoMessage = "Export verified: ${export.fileName}"
+                        infoMessage = "Export cancelled."
                     )
                 }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isExporting = false,
-                        exportProgressText = "",
-                        errorMessage = "Export failed: ${err.localizedMessage ?: "Unknown codec error"}"
-                    )
-                }
+                throw e
             }
         }
+    }
+
+    fun cancelExport() {
+        exportJob?.cancel()
+        exportJob = null
     }
 
     fun shareFile(filePath: String, mimeType: String, title: String) {
         runCatching {
             val file = File(filePath)
+            if (!file.exists() || !file.canRead()) {
+                throw IllegalStateException("File is missing or unreadable on disk.")
+            }
             val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", file)
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = mimeType
@@ -805,28 +825,42 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun addReferenceImage(uri: Uri, category: ReferenceCategory, isRuhiNoir: Boolean, authorized: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
+            var dst: File? = null
+            try {
                 val refsDir = File(appContext.filesDir, "refs").apply { mkdirs() }
                 val id = UUID.randomUUID().toString()
-                val dst = File(refsDir, "${id}.jpg")
+                val target = File(refsDir, "${id}.jpg")
+                dst = target
                 appContext.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(dst).use { out -> input.copyTo(out) }
+                    FileOutputStream(target).use { out -> input.copyTo(out) }
                 } ?: throw IllegalStateException("Could not open reference image.")
+
+                if (target.length() <= 0L) {
+                    throw IllegalStateException("Selected reference image is empty.")
+                }
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(target.absolutePath, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    throw IllegalStateException("Selected file is not a valid image.")
+                }
 
                 repository.saveReference(
                     ReferenceImageEntity(
                         id = id,
                         modeTag = if (isRuhiNoir) "RUHI_NOIR" else "UNIVERSAL",
                         category = category.name,
-                        localPath = dst.absolutePath,
+                        localPath = target.absolutePath,
                         label = category.title,
                         authorized = authorized,
                         createdAtMs = System.currentTimeMillis()
                     )
                 )
-            }.onSuccess {
                 _uiState.update { it.copy(infoMessage = "Added ${category.shortLabel} reference.") }
-            }.onFailure { e ->
+            } catch (e: CancellationException) {
+                dst?.delete()
+                throw e
+            } catch (e: Exception) {
+                dst?.delete()
                 _uiState.update { it.copy(errorMessage = e.localizedMessage ?: "Failed to save reference image.") }
             }
         }
@@ -841,14 +875,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun analyzeCustomAudioTrack(uri: Uri) {
         viewModelScope.launch {
-            var name = "audio_track"
-            withContext(Dispatchers.IO) {
-                appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) name = c.getString(0) ?: name
+            try {
+                var name = "audio_track"
+                withContext(Dispatchers.IO) {
+                    appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) name = c.getString(0) ?: name
+                    }
                 }
+                val durationMs = inspector.readMediaDurationMs(uri).coerceAtLeast(1_000L)
+                val result = inspector.analyzeAudio(uri, durationMs, true)
+                _uiState.update { it.copy(customAudioName = name, customAudioAnalysis = result, infoMessage = "Audio waveform analyzed: $name") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Custom audio analysis failed", e)
+                _uiState.update { it.copy(errorMessage = "Audio analysis failed: ${e.localizedMessage ?: "Unsupported audio format"}") }
             }
-            val result = inspector.analyzeAudio(uri, 60_000L, true)
-            _uiState.update { it.copy(customAudioName = name, customAudioAnalysis = result, infoMessage = "Audio waveform analyzed: $name") }
         }
     }
 
