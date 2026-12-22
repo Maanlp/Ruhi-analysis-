@@ -4,6 +4,15 @@ on:
   push:
     branches: ["main"]
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Build variant (debug uses DebugAppCheckProvider, release uses reCAPTCHA Enterprise)"
+        required: false
+        default: "debug"
+        type: choice
+        options:
+          - debug
+          - release
 
 permissions:
   contents: write
@@ -43,8 +52,13 @@ jobs:
           /tmp/gradle-9.3.1/bin/gradle --version
 
       - name: Ensure debug keystore exists on CI runner
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ ! -f debug.keystore ]; then
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
+            echo "Restored persistent debug.keystore from secret."
+          elif [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
               base64 -d debug.keystore.base64 > debug.keystore
             else
@@ -76,11 +90,31 @@ jobs:
           fi
 
       - name: Build Debug APK
+        if: ${{ inputs.build_type != 'release' }}
         run: /tmp/gradle-9.3.1/bin/gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Build Signed Release APK
+        if: ${{ inputs.build_type == 'release' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Release build requires RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, and RELEASE_KEY_PASSWORD secrets."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/my-upload-key.jks"
+          export KEYSTORE_PATH="$GITHUB_WORKSPACE/my-upload-key.jks"
+          /tmp/gradle-9.3.1/bin/gradle :app:assembleRelease --no-daemon --stacktrace
 
       - name: Rename APK for release
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk Ruhi-Noir-Reel-Intelligence-Pro.apk
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            cp app/build/outputs/apk/release/app-release.apk Ruhi-Noir-Reel-Intelligence-Pro.apk
+          else
+            cp app/build/outputs/apk/debug/app-debug.apk Ruhi-Noir-Reel-Intelligence-Pro.apk
+          fi
           ls -lh Ruhi-Noir-Reel-Intelligence-Pro.apk
 
       - name: Upload APK artifact
@@ -94,7 +128,7 @@ jobs:
         with:
           tag_name: latest
           name: "Ruhi Noir — Latest APK"
-          body: "Automated debug APK build from the `main` branch."
+          body: "Automated APK build from the `main` branch."
           files: Ruhi-Noir-Reel-Intelligence-Pro.apk
           make_latest: "true"
         env:
