@@ -60,6 +60,17 @@ jobs:
             fi
           fi
 
+      - name: Restore google-services.json from secret (if set)
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            echo "Restored app/google-services.json from GitHub secret."
+          elif [ ! -f app/google-services.json ]; then
+            echo "::warning::app/google-services.json is missing! Gemini/Firebase AI Logic will fail inside this APK until GOOGLE_SERVICES_JSON secret is added."
+          fi
+
       - name: Build Debug APK
         run: /tmp/gradle-9.3.1/bin/gradle :app:assembleDebug --no-daemon --stacktrace
 

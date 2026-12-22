@@ -234,15 +234,14 @@ fun AnalyzeVideoScreen(
 
                         Text("Report Language", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             ReportLanguage.entries.forEach { lang ->
                                 FilterChip(
                                     selected = uiState.reportLanguage == lang,
                                     onClick = { onLanguageChange(lang) },
-                                    label = { Text(lang.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    modifier = Modifier.weight(1f)
+                                    label = { Text(lang.label, maxLines = 1) }
                                 )
                             }
                         }

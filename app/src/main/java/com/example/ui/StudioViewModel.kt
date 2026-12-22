@@ -335,6 +335,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 completed.add(AnalysisStage.REFERENCES)
 
                 // Stages 5, 6, 9, 10, 11, 12 via Firebase AI Logic Gemini multimodal
+                if (com.google.firebase.FirebaseApp.getApps(appContext).isEmpty()) {
+                    com.google.firebase.FirebaseApp.initializeApp(appContext)
+                }
+                if (com.google.firebase.FirebaseApp.getApps(appContext).isEmpty()) {
+                    throw IllegalStateException(
+                        "Firebase config (app/google-services.json) is missing from this APK build. " +
+                            "Use the AI Studio built-in APK/preview, or add GOOGLE_SERVICES_JSON in GitHub Actions Secrets before building the APK."
+                    )
+                }
                 setStage(AnalysisStage.VISUAL_QUALITY, "Running multimodal inspection (${geminiBitmaps.size} frames)...")
                 val report = gemini.analyzeVideo(
                     projectId = projectId,
