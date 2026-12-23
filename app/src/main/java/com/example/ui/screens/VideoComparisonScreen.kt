@@ -58,10 +58,14 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.example.data.local.ProjectEntity
+import com.example.domain.EditPlan
 import com.example.domain.EnhancementResult
 import com.example.domain.ExportInspectionComparison
+import com.example.domain.RenderPlanResolver
+import com.example.domain.ResolvedRenderPlan
 import com.example.domain.StudioDestination
 import com.example.domain.ThreeWayComparison
+import com.example.domain.VideoTechnicalMetadata
 import com.example.domain.formatBytes
 import com.example.domain.formatTimecode
 import com.example.ui.components.EmptyStatePanel
@@ -90,6 +94,8 @@ fun VideoComparisonScreen(
     exportedFilePath: String? = null,
     exportComparison: ExportInspectionComparison? = null,
     latestEnhancement: EnhancementResult? = null,
+    editPlan: EditPlan? = null,
+    sourceMeta: VideoTechnicalMetadata? = null,
     onNavigate: (StudioDestination) -> Unit
 ) {
     var sortBy by remember { mutableStateOf(CompareSort.OVERALL) }
@@ -156,7 +162,10 @@ fun VideoComparisonScreen(
                     originalUri = originalVideoUri,
                     exportedPath = activeRightPath,
                     rightLabel = activeRightLabel,
-                    comparison = if (activeRightLabel == "EDITED EXPORT") exportComparison else null
+                    comparison = if (activeRightLabel == "EDITED EXPORT") exportComparison else null,
+                    resolvedPlan = remember(editPlan, sourceMeta) {
+                        if (editPlan != null) RenderPlanResolver.resolve(editPlan, sourceMeta) else null
+                    }
                 )
             }
         }
@@ -301,7 +310,8 @@ private fun SynchronizedComparisonSection(
     originalUri: String,
     exportedPath: String,
     rightLabel: String,
-    comparison: ExportInspectionComparison?
+    comparison: ExportInspectionComparison?,
+    resolvedPlan: ResolvedRenderPlan?
 ) {
     val context = LocalContext.current
     var isPlaying by remember { mutableStateOf(false) }
@@ -337,19 +347,20 @@ private fun SynchronizedComparisonSection(
         }
     }
 
-    LaunchedEffect(isPlaying) {
+    LaunchedEffect(isPlaying, origPlayer, editPlayer) {
         if (isPlaying) {
-            origPlayer.play()
-            editPlayer.play()
+            runCatching { origPlayer.play(); editPlayer.play() }
             while (isPlaying) {
-                val d = maxOf(origPlayer.duration, editPlayer.duration).coerceAtLeast(1000L)
+                val origDur = runCatching { origPlayer.duration }.getOrDefault(0L)
+                val editDur = runCatching { editPlayer.duration }.getOrDefault(0L)
+                val d = maxOf(origDur, editDur).coerceAtLeast(1000L)
                 maxDurationMs = d
-                positionMs = origPlayer.currentPosition.coerceIn(0L, d)
+                val curOrig = runCatching { origPlayer.currentPosition }.getOrDefault(0L)
+                positionMs = curOrig.coerceIn(0L, d)
                 delay(120L)
             }
         } else {
-            origPlayer.pause()
-            editPlayer.pause()
+            runCatching { origPlayer.pause(); editPlayer.pause() }
         }
     }
 
@@ -393,13 +404,26 @@ private fun SynchronizedComparisonSection(
             Slider(
                 value = positionMs.toFloat().coerceIn(0f, maxDurationMs.toFloat()),
                 onValueChange = { v ->
-                    val target = v.toLong()
-                    positionMs = target
-                    origPlayer.seekTo(target.coerceAtMost(origPlayer.duration.coerceAtLeast(0L)))
-                    editPlayer.seekTo(target.coerceAtMost(editPlayer.duration.coerceAtLeast(0L)))
+                    val sourceTargetMs = v.toLong()
+                    positionMs = sourceTargetMs
+                    val origDur = runCatching { origPlayer.duration }.getOrDefault(0L).coerceAtLeast(0L)
+                    val editDur = runCatching { editPlayer.duration }.getOrDefault(0L).coerceAtLeast(0L)
+                    val mappedEditMs = resolvedPlan?.sourceTimeToOutputMs(sourceTargetMs) ?: sourceTargetMs
+                    runCatching {
+                        origPlayer.seekTo(sourceTargetMs.coerceAtMost(origDur))
+                        editPlayer.seekTo(mappedEditMs.coerceIn(0L, editDur))
+                    }
                 },
                 valueRange = 0f..maxDurationMs.toFloat()
             )
+            if (resolvedPlan != null && resolvedPlan.segments.isNotEmpty()) {
+                val mappedPreview = resolvedPlan.sourceTimeToOutputMs(positionMs)
+                Text(
+                    "Seek: orig ${formatTimecode(positionMs)} → edit ${mappedPreview?.let(::formatTimecode) ?: "cut out"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
             Text("Seek position: ${formatTimecode(positionMs)} / ${formatTimecode(maxDurationMs)}", style = MaterialTheme.typography.labelSmall)
 
             if (comparison != null) {

@@ -19,6 +19,7 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.PrivacyTip
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.WarningAmber
@@ -66,6 +67,7 @@ internal fun EnhancementStudioPanel(
     onEnhanceVideo: () -> Unit,
     onCancelEnhancement: () -> Unit,
     onShareEnhanced: (String) -> Unit,
+    onSaveEnhanced: (String) -> Unit = {},
     onNavigate: (StudioDestination) -> Unit
 ) {
     val cfg = uiState.enhancementConfig
@@ -334,6 +336,7 @@ internal fun EnhancementStudioPanel(
                 ModelSlotId.entries.forEach { slot ->
                     val status = uiState.modelStatuses.firstOrNull { it.slot == slot }
                     val valid = status?.isValidated == true
+                    val isWired = slot == ModelSlotId.SUPER_RESOLUTION
                     HorizontalDivider()
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -343,12 +346,19 @@ internal fun EnhancementStudioPanel(
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Icon(
-                                    if (valid) Icons.Outlined.CheckCircle else Icons.Outlined.WarningAmber,
+                                    if (valid && isWired) Icons.Outlined.CheckCircle else Icons.Outlined.WarningAmber,
                                     contentDescription = null,
-                                    tint = if (valid) VerdictEmerald else VerdictAmber,
+                                    tint = if (valid && isWired) VerdictEmerald else VerdictAmber,
                                     modifier = Modifier.size(15.dp)
                                 )
                                 Text(slot.displayName, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                            }
+                            if (!isWired) {
+                                Text(
+                                    "Inactive — inference wiring pending (validated files stored locally only, not executed in pipeline)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = VerdictAmber
+                                )
                             }
                             Text(
                                 "${slot.licenseName} • Min ${slot.recommendedMinRamMb}MB RAM • ${slot.inputSpec}",
@@ -358,7 +368,7 @@ internal fun EnhancementStudioPanel(
                             Text(
                                 status?.statusMessage ?: "Not installed",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (valid) VerdictEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (valid && isWired) VerdictEmerald else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             status?.sha256Hex?.let { digest ->
                                 Text(
@@ -479,7 +489,15 @@ internal fun EnhancementStudioPanel(
                         ) {
                             Icon(Icons.AutoMirrored.Outlined.CompareArrows, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("3-Way Compare")
+                            Text("Compare")
+                        }
+                        OutlinedButton(
+                            onClick = { onSaveEnhanced(enh.filePath) },
+                            modifier = Modifier.weight(1f).testTag("save_enhanced_mp4_btn")
+                        ) {
+                            Icon(Icons.Outlined.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Save MP4")
                         }
                         Button(
                             onClick = { onShareEnhanced(enh.filePath) },

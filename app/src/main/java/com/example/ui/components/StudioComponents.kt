@@ -333,6 +333,18 @@ fun VideoPlayerBox(
     var lastAppliedSeekMs by remember(uriString) { mutableStateOf<Long?>(null) }
     var isPrepared by remember(uriString) { mutableStateOf(false) }
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
+    var previewTimeMs by remember(uriString) { mutableStateOf(0L) }
+
+    androidx.compose.runtime.LaunchedEffect(uriString, isPrepared, editPlan?.textLayers) {
+        if (!isPrepared) return@LaunchedEffect
+        while (true) {
+            val vv = videoViewRef
+            if (vv != null) {
+                previewTimeMs = runCatching { vv.currentPosition.toLong().coerceAtLeast(0L) }.getOrDefault(previewTimeMs)
+            }
+            kotlinx.coroutines.delay(120L)
+        }
+    }
 
     DisposableEffect(uriString) {
         onDispose {
@@ -469,10 +481,13 @@ fun VideoPlayerBox(
             }
         }
 
-        // Live non-destructive timed multi-layer text preview (mirrors TextLayerBitmapOverlay burn-in)
+        // Live non-destructive timed multi-layer text preview (time-synced with computeTextLayerAnimation)
         val plan = editPlan
         if (plan != null && plan.textLayers.isNotEmpty()) {
             plan.textLayers.filter { it.text.isNotBlank() }.forEach { layer ->
+                val anim = com.example.media.ColorAndAudioMath.computeTextLayerAnimation(layer, previewTimeMs) ?: return@forEach
+                val effAlpha = anim.first.coerceIn(0f, 1f)
+                if (effAlpha <= 0.01f) return@forEach
                 val yAlign = when {
                     layer.posY < 0.36f -> Alignment.TopCenter
                     layer.posY > 0.64f -> Alignment.BottomCenter
@@ -483,14 +498,14 @@ fun VideoPlayerBox(
                     style = MaterialTheme.typography.titleMedium.copy(
                         fontWeight = if (layer.isBold) FontWeight.Bold else FontWeight.Normal
                     ),
-                    color = Color(layer.colorArgb.toInt()).copy(alpha = layer.opacity.coerceIn(0.1f, 1f)),
+                    color = Color(layer.colorArgb.toInt()).copy(alpha = effAlpha),
                     modifier = Modifier
                         .align(yAlign)
                         .padding(horizontal = 24.dp, vertical = 36.dp)
                         .then(
                             if (layer.backgroundEnabled) {
                                 Modifier
-                                    .background(Color(layer.backgroundColorArgb.toInt()), RoundedCornerShape(8.dp))
+                                    .background(Color(layer.backgroundColorArgb.toInt()).copy(alpha = effAlpha * 0.7f), RoundedCornerShape(8.dp))
                                     .padding(horizontal = 12.dp, vertical = 6.dp)
                             } else Modifier
                         )
@@ -512,6 +527,24 @@ fun VideoPlayerBox(
                     .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
                     .padding(horizontal = 12.dp, vertical = 6.dp)
             )
+        }
+
+        // Honest preview capability disclosure when edit plan is attached
+        if (editPlan != null) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp),
+                shape = RoundedCornerShape(6.dp),
+                color = Color.Black.copy(alpha = 0.65f)
+            ) {
+                Text(
+                    text = "Approx. preview • Cuts, speed, audio DSP & shaders apply on export",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.9f),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
         }
     }
 }

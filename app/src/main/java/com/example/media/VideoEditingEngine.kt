@@ -18,6 +18,7 @@ import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.FrameDropEffect
 import androidx.media3.effect.OverlayEffect
@@ -36,12 +37,15 @@ import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
 import com.example.domain.AnalysisReport
 import com.example.domain.AudioAnalysisResult
+import com.example.domain.AudioPolicy
 import com.example.domain.DeviceEncoderCapabilities
 import com.example.domain.EditPlan
 import com.example.domain.ExportInspectionComparison
 import com.example.domain.ExportResult
 import com.example.domain.FpsPreset
 import com.example.domain.LocalTemporalSummary
+import com.example.domain.RenderPlanResolver
+import com.example.domain.ResolvedRenderPlan
 import com.example.domain.SamplingOption
 import com.example.domain.VideoCodecOption
 import com.example.domain.VideoTechnicalMetadata
@@ -152,20 +156,18 @@ class VideoEditingEngine(private val context: Context) {
         editPlan: EditPlan,
         onProgress: (String, Float?) -> Unit = { _, _ -> }
     ): Result<ExportResult> {
-        val srcDurationMs = sourceMeta?.durationMs ?: 0L
-        val (estW, estH) = ColorAndAudioMath.computeOutputDimensions(
-            sourceMeta?.width ?: 1080,
-            sourceMeta?.height ?: 1920,
-            editPlan.exportSettings
-        )
-        val estFps = editPlan.exportSettings.fps.targetFps.takeIf { it > 0 }
+        val plan = RenderPlanResolver.resolve(editPlan, sourceMeta)
+        if (!plan.isValid) {
+            return Result.failure(IllegalStateException(plan.validationErrors.joinToString(" ")))
+        }
+        val estFps = plan.requestedFps.takeIf { it > 0 }
             ?: (sourceMeta?.averageFps?.toInt() ?: 30)
         val requiredBytes = estimateRequiredExportBytes(
-            durationMs = srcDurationMs.coerceAtLeast(1000L),
-            width = estW,
-            height = estH,
+            durationMs = plan.outputDurationMs.coerceAtLeast(1000L),
+            width = plan.outputWidth,
+            height = plan.outputHeight,
             fps = estFps,
-            bitrateMbps = editPlan.exportSettings.bitrateMbps.takeIf { it > 0f },
+            bitrateMbps = plan.requestedBitrateMbps.takeIf { it > 0f },
             sourceSizeBytes = sourceMeta?.fileSizeBytes ?: 0L,
             includeIntermediatePass = false
         )
@@ -173,23 +175,16 @@ class VideoEditingEngine(private val context: Context) {
             val needMb = (requiredBytes / (1024L * 1024L)).coerceAtLeast(1L)
             return Result.failure(IllegalStateException("Insufficient storage space to export MP4 safely (need ~${needMb} MB free)."))
         }
-        val useLossless = ColorAndAudioMath.canUseLosslessRemux(editPlan, srcDurationMs) &&
-            !editPlan.audioConfig.silentExport &&
-            editPlan.audioConfig.musicUriString == null
 
-        return if (useLossless) {
-            exportTrimmedMp4(sourceUri, projectName, editPlan) { msg -> onProgress(msg, null) }
+        return if (plan.canUseLosslessRemux) {
+            exportTrimmedMp4(sourceUri, projectName, editPlan, plan) { msg -> onProgress(msg, null) }
         } else {
-            exportWithMedia3(sourceUri, projectName, sourceMeta, sourceAudio, editPlan, onProgress)
+            exportWithMedia3(sourceUri, projectName, sourceMeta, sourceAudio, editPlan, plan, onProgress)
         }
     }
 
     /**
-     * Genuine AndroidX Media3 Transformer GPU & Audio export pipeline.
-     * Burns OpenGL ES colour grading, sharpness, skin-tone protection, multi-layer timed text overlays,
-     * multi-segment cuts/reordering/speed changes, aspect-ratio/resolution/FPS transforms,
-     * real PCM audio DSP (volume, fades, 80Hz high-pass rumble filter, peak normalization, soft limiter),
-     * silent export, and optional imported background music mixing directly into the exported MP4.
+     * Genuine AndroidX Media3 Transformer GPU & Audio export pipeline driven strictly by [ResolvedRenderPlan].
      */
     @OptIn(UnstableApi::class)
     suspend fun exportWithMedia3(
@@ -198,8 +193,13 @@ class VideoEditingEngine(private val context: Context) {
         sourceMeta: VideoTechnicalMetadata?,
         sourceAudio: AudioAnalysisResult?,
         editPlan: EditPlan,
+        resolvedPlan: ResolvedRenderPlan? = null,
         onProgress: (String, Float?) -> Unit = { _, _ -> }
     ): Result<ExportResult> {
+        val plan = resolvedPlan ?: RenderPlanResolver.resolve(editPlan, sourceMeta)
+        if (!plan.isValid) {
+            return Result.failure(IllegalStateException(plan.validationErrors.joinToString(" ")))
+        }
         val exportDir = withContext(Dispatchers.IO) { File(context.cacheDir, "exports").apply { mkdirs() } }
         val safeName = projectName.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(32).ifBlank { "ruhi_noir_reel" }
         val outFile = File(exportDir, "${safeName}_pro_${System.currentTimeMillis()}.mp4")
@@ -208,51 +208,41 @@ class VideoEditingEngine(private val context: Context) {
         return try {
             onProgress("Preparing Media3 GPU & audio pipeline...", 0.02f)
 
-            val srcW = sourceMeta?.width ?: 1080
-            val srcH = sourceMeta?.height ?: 1920
-            val srcDurationMs = (sourceMeta?.durationMs ?: 0L).coerceAtLeast(100L)
-            val effectiveSettings = editPlan.exportSettings.copy(
-                rotationDegrees = if (editPlan.exportSettings.rotationDegrees != 0) editPlan.exportSettings.rotationDegrees else editPlan.rotationDegrees
-            )
-
-            val (targetW, targetH) = ColorAndAudioMath.computeOutputDimensions(srcW, srcH, effectiveSettings)
+            val targetW = plan.outputWidth
+            val targetH = plan.outputHeight
             val videoEffects = mutableListOf<Effect>()
 
-            if (effectiveSettings.rotationDegrees != 0) {
+            if (plan.requestedRotationDegrees != 0) {
                 videoEffects.add(
                     ScaleAndRotateTransformation.Builder()
-                        .setRotationDegrees(effectiveSettings.rotationDegrees.toFloat())
+                        .setRotationDegrees(plan.requestedRotationDegrees.toFloat())
                         .build()
                 )
             }
 
             // Aspect ratio crop + resolution scaling (conventional resizing — not AI super-resolution)
-            val needsScale = targetW != (sourceMeta?.effectiveWidth ?: targetW) ||
-                targetH != (sourceMeta?.effectiveHeight ?: targetH)
-            if (needsScale || effectiveSettings.aspectRatio != com.example.domain.AspectRatioPreset.ORIGINAL) {
+            val srcEffW = sourceMeta?.effectiveWidth ?: targetW
+            val srcEffH = sourceMeta?.effectiveHeight ?: targetH
+            val needsScale = targetW != srcEffW || targetH != srcEffH
+            if (needsScale || plan.aspectRatio != com.example.domain.AspectRatioPreset.ORIGINAL) {
                 videoEffects.add(
                     Presentation.createForWidthAndHeight(targetW, targetH, Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP)
                 )
             }
 
-            // Target FPS conversion via Media3 FrameDropEffect (conventional frame conversion, not AI interpolation)
-            val reqFps = effectiveSettings.fps.targetFps
-            if (reqFps > 0) {
-                val srcFps = sourceMeta?.averageFps?.toFloat() ?: reqFps.toFloat()
-                if (reqFps < srcFps - 1f) {
-                    videoEffects.add(FrameDropEffect.createSimpleFrameDropEffect(srcFps, reqFps.toFloat()))
-                }
+            // Target FPS conversion via Media3 FrameDropEffect (conventional regular frame-drop cadence)
+            if (plan.fpsWillDropFrames) {
+                val srcFps = sourceMeta?.averageFps?.toFloat() ?: plan.requestedFps.toFloat()
+                videoEffects.add(FrameDropEffect.createSimpleFrameDropEffect(srcFps, plan.requestedFps.toFloat()))
             }
 
             // Real OpenGL ES 2.0 colour grading, white balance, shadows/highlights, skin protection & sharpness
-            val activeGrade = editPlan.colorGrade
-            val hasColorGrade = !activeGrade.isIdentity()
-            if (hasColorGrade) {
-                videoEffects.add(ColorGradeGlEffect(activeGrade))
+            if (plan.hasColorGrade) {
+                videoEffects.add(ColorGradeGlEffect(plan.colorGrade))
             }
 
-            // Real Canvas-rendered timed multi-layer text overlay burn-in
-            val activeTextLayers = editPlan.textLayers.filter { it.text.isNotBlank() }
+            // Real Canvas-rendered timed multi-layer text overlay burn-in (output timeline positions)
+            val activeTextLayers = plan.textLayers.map { it.layer }
             if (activeTextLayers.isNotEmpty()) {
                 videoEffects.add(
                     OverlayEffect(
@@ -261,114 +251,136 @@ class VideoEditingEngine(private val context: Context) {
                 )
             }
 
-            // Determine active timeline segments (supports multi-segment cut, join, reorder, speed)
-            val rawSegments = editPlan.segments.filter { it.enabled && it.endMs > it.startMs }
-            val segments = if (rawSegments.isNotEmpty()) {
-                rawSegments
-            } else {
-                val s = editPlan.trimStartMs.coerceIn(0L, srcDurationMs)
-                val e = (if (editPlan.trimEndMs > s) editPlan.trimEndMs else srcDurationMs).coerceIn(s + 100L, srcDurationMs)
-                listOf(
-                    com.example.domain.TimelineSegmentEdit(
-                        startMs = s,
-                        endMs = e,
-                        speedFactor = editPlan.speedFactor.coerceIn(0.5f, 2f),
-                        label = "Main"
-                    )
-                )
-            }
-            val expectedOutputMs = ColorAndAudioMath.computeTimelineOutputDurationMs(segments, srcDurationMs)
+            val expectedOutputMs = plan.outputDurationMs
+            val includeOrigAudio = plan.audioPolicy == AudioPolicy.ORIGINAL_ONLY ||
+                plan.audioPolicy == AudioPolicy.ORIGINAL_PLUS_MUSIC
+            val hasMusic = plan.audioPolicy == AudioPolicy.MUSIC_ONLY ||
+                plan.audioPolicy == AudioPolicy.ORIGINAL_PLUS_MUSIC
 
-            // Build real audio processor chain for original audio track
-            val audioCfg = editPlan.audioConfig.copy(
-                silentExport = editPlan.audioConfig.silentExport || editPlan.muteAudio
-            )
-            val normGain = if (audioCfg.peakNormalize) {
+            val normGain = if (includeOrigAudio && plan.peakNormalize) {
                 ColorAndAudioMath.computePeakNormalizationGain(sourceAudio?.peakDbfs)
             } else {
                 1f
             }
-            val origAudioProcessors = mutableListOf<AudioProcessor>()
-            val needsOrigAudioDsp = audioCfg.requiresAudioProcessing() && !audioCfg.silentExport
-            if (needsOrigAudioDsp) {
-                origAudioProcessors.add(RuhiAudioProcessor(audioCfg, expectedOutputMs, normGain))
-            }
+            val origAudioCfg = editPlan.audioConfig.copy(
+                silentExport = !includeOrigAudio,
+                originalVolume = (plan.originalVolume * plan.mixHeadroomGain).coerceIn(0f, 2.5f),
+                fadeInMs = plan.fadeInMs,
+                fadeOutMs = plan.fadeOutMs,
+                peakNormalize = plan.peakNormalize,
+                preventClipping = plan.preventClipping,
+                highPassNoiseFilter = plan.highPassNoiseFilter
+            )
+            val needsOrigAudioDsp = includeOrigAudio && (
+                origAudioCfg.requiresAudioProcessing() ||
+                    abs(plan.audioGainDb) > 0.05f ||
+                    plan.mixHeadroomGain < 0.99f
+                )
 
-            val videoItems = segments.map { seg ->
+            val videoItems = plan.segments.map { seg ->
                 val clipBuilder = MediaItem.ClippingConfiguration.Builder()
-                    .setStartPositionMs(seg.startMs.coerceAtLeast(0L))
-                    .setEndPositionMs(seg.endMs.coerceAtLeast(seg.startMs + 50L))
+                    .setStartPositionMs(seg.sourceStartMs.coerceAtLeast(0L))
+                    .setEndPositionMs(seg.sourceEndMs.coerceAtLeast(seg.sourceStartMs + 50L))
                 val mediaItem = MediaItem.Builder()
                     .setUri(sourceUri)
                     .setClippingConfiguration(clipBuilder.build())
                     .build()
 
+                val speedChanged = abs(seg.speedFactor - 1f) > 0.01f
                 val segVideoEffects = mutableListOf<Effect>().apply {
                     addAll(videoEffects)
-                    if (abs(seg.speedFactor - 1f) > 0.01f) {
+                    if (speedChanged) {
+                        @Suppress("DEPRECATION")
                         add(SpeedChangeEffect(seg.speedFactor.coerceIn(0.5f, 2.0f)))
                     }
                 }
-                val segAudioProcessors = if (origAudioProcessors.isNotEmpty()) {
-                    listOf(RuhiAudioProcessor(audioCfg, ((seg.endMs - seg.startMs) / seg.speedFactor.coerceIn(0.5f, 2f)).toLong(), normGain))
-                } else {
-                    emptyList()
+                val segAudioProcessors = mutableListOf<AudioProcessor>()
+                if (includeOrigAudio) {
+                    if (speedChanged) {
+                        // Pitch-preserving audio speed synced strictly with video segment speedFactor
+                        segAudioProcessors.add(
+                            SonicAudioProcessor().apply {
+                                setSpeed(seg.speedFactor.coerceIn(0.5f, 2.0f))
+                                setPitch(1.0f)
+                            }
+                        )
+                    }
+                    if (needsOrigAudioDsp) {
+                        // Global output-timeline fade offset prevents fades from restarting per segment
+                        segAudioProcessors.add(
+                            RuhiAudioProcessor(
+                                config = origAudioCfg,
+                                totalDurationMs = expectedOutputMs,
+                                normalizeGain = normGain,
+                                globalStartOffsetMs = seg.outStartMs
+                            )
+                        )
+                    }
                 }
 
                 EditedMediaItem.Builder(mediaItem)
-                    .setRemoveAudio(audioCfg.silentExport || !audioCfg.preserveOriginalAudio)
+                    .setRemoveAudio(!includeOrigAudio)
                     .setEffects(Effects(segAudioProcessors, segVideoEffects))
                     .build()
             }
 
-            val videoSequence = if (audioCfg.silentExport || !audioCfg.preserveOriginalAudio) {
-                EditedMediaItemSequence.withVideoFrom(videoItems)
-            } else {
+            val videoSequence = if (includeOrigAudio) {
                 EditedMediaItemSequence.withAudioAndVideoFrom(videoItems)
+            } else {
+                EditedMediaItemSequence.withVideoFrom(videoItems)
             }
 
             val sequences = mutableListOf(videoSequence)
-            val hasMusic = !audioCfg.silentExport && !audioCfg.musicUriString.isNullOrBlank()
-            if (hasMusic) {
-                val musicUri = Uri.parse(audioCfg.musicUriString)
-                val musicStart = audioCfg.musicStartMs.coerceAtLeast(0L)
-                val musicEnd = if (audioCfg.musicEndMs > musicStart) {
-                    minOf(audioCfg.musicEndMs, musicStart + expectedOutputMs)
-                } else {
-                    musicStart + expectedOutputMs
-                }
+            if (hasMusic && !plan.musicUriString.isNullOrBlank()) {
+                val musicUri = Uri.parse(plan.musicUriString)
                 val musicItem = MediaItem.Builder()
                     .setUri(musicUri)
                     .setClippingConfiguration(
                         MediaItem.ClippingConfiguration.Builder()
-                            .setStartPositionMs(musicStart)
-                            .setEndPositionMs(musicEnd.coerceAtLeast(musicStart + 200L))
+                            .setStartPositionMs(plan.musicSourceStartMs)
+                            .setEndPositionMs(plan.musicSourceEndMs.coerceAtLeast(plan.musicSourceStartMs + 200L))
                             .build()
                     )
                     .build()
-                val musicDspCfg = audioCfg.copy(
-                    originalVolume = audioCfg.musicVolume,
+                val musicDspCfg = editPlan.audioConfig.copy(
+                    silentExport = false,
+                    originalVolume = (plan.musicVolume * plan.mixHeadroomGain).coerceIn(0f, 2.5f),
+                    fadeInMs = plan.fadeInMs,
+                    fadeOutMs = plan.fadeOutMs,
                     peakNormalize = false,
+                    preventClipping = plan.preventClipping,
                     highPassNoiseFilter = false
                 )
                 val musicEdited = EditedMediaItem.Builder(musicItem)
                     .setRemoveVideo(true)
-                    .setEffects(Effects(listOf(RuhiAudioProcessor(musicDspCfg, expectedOutputMs)), emptyList()))
+                    .setEffects(
+                        Effects(
+                            listOf(
+                                RuhiAudioProcessor(
+                                    config = musicDspCfg,
+                                    totalDurationMs = expectedOutputMs,
+                                    normalizeGain = 1f,
+                                    globalStartOffsetMs = 0L
+                                )
+                            ),
+                            emptyList()
+                        )
+                    )
                     .build()
                 sequences.add(EditedMediaItemSequence.withAudioFrom(listOf(musicEdited)))
             }
 
             val composition = Composition.Builder(sequences).build()
 
-            val targetMime = if (effectiveSettings.videoCodec == VideoCodecOption.H265_HEVC) {
+            val targetMime = if (plan.requestedCodec == VideoCodecOption.H265_HEVC) {
                 MimeTypes.VIDEO_H265
             } else {
                 MimeTypes.VIDEO_H264
             }
 
             val encSettingsBuilder = VideoEncoderSettings.Builder()
-            if (effectiveSettings.bitrateMbps > 0f) {
-                encSettingsBuilder.setBitrate((effectiveSettings.bitrateMbps * 1_000_000f).toInt().coerceAtLeast(1_000_000))
+            if (plan.requestedBitrateMbps > 0f) {
+                encSettingsBuilder.setBitrate((plan.requestedBitrateMbps * 1_000_000f).toInt().coerceAtLeast(1_000_000))
             }
             val encoderFactory = DefaultEncoderFactory.Builder(context)
                 .setRequestedVideoEncoderSettings(encSettingsBuilder.build())
@@ -376,15 +388,15 @@ class VideoEditingEngine(private val context: Context) {
                 .build()
 
             // Run Media3 Transformer strictly on Main Looper with REAL progress polling + cancellation
-            withContext(Dispatchers.Main) {
-                suspendCancellableCoroutine<Unit> { cont ->
+            val m3Result: M3ExportResult = withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine<M3ExportResult> { cont ->
                     val transformer = Transformer.Builder(context)
                         .setVideoMimeType(targetMime)
                         .setAudioMimeType(MimeTypes.AUDIO_AAC)
                         .setEncoderFactory(encoderFactory)
                         .addListener(object : Transformer.Listener {
                             override fun onCompleted(composition: Composition, exportResult: M3ExportResult) {
-                                if (cont.isActive) cont.resume(Unit)
+                                if (cont.isActive) cont.resume(exportResult)
                             }
 
                             override fun onError(
@@ -437,23 +449,36 @@ class VideoEditingEngine(private val context: Context) {
             val verified = verifyOutputFileMetadata(outFile)
             succeeded = true
 
+            val codecFallbackNote = if (verified.videoCodec != null && !verified.videoCodec.equals(targetMime, ignoreCase = true)) {
+                "Encoder fallback used: requested $targetMime, produced ${verified.videoCodec} (${m3Result.videoEncoderName ?: "device encoder"})."
+            } else null
+
             val modeLabel = buildList {
                 add("Media3 GPU")
-                if (hasColorGrade) add("Grade")
+                if (plan.hasColorGrade) add("Grade")
                 if (activeTextLayers.isNotEmpty()) add("${activeTextLayers.size} Text")
-                if (segments.size > 1) add("${segments.size} Cuts")
-                if (hasMusic) add("Music Mix")
-                if (audioCfg.silentExport) add("Silent")
+                if (plan.segments.size > 1) add("${plan.segments.size} Cuts")
+                when (plan.audioPolicy) {
+                    AudioPolicy.SILENT -> add("Silent")
+                    AudioPolicy.MUSIC_ONLY -> add("Music Only")
+                    AudioPolicy.ORIGINAL_PLUS_MUSIC -> add("Music Mix")
+                    AudioPolicy.ORIGINAL_ONLY -> Unit
+                }
             }.joinToString(" • ")
 
             val note = buildString {
                 append("Verified MP4 (${verified.width}×${verified.height}, ${formatTimecode(verified.durationMs)}) via AndroidX Media3 Transformer.")
-                if (hasColorGrade) append(" GPU colour grade burned in (${activeGrade.preset.title}).")
+                append(" Audio: ${plan.audioPolicy.label}.")
+                if (plan.hasColorGrade) append(" GPU colour grade burned in (${plan.colorGrade.preset.title}).")
                 if (activeTextLayers.isNotEmpty()) append(" ${activeTextLayers.size} timed text layer(s) burned in.")
-                if (needsOrigAudioDsp) append(" Real PCM audio processing applied.")
-                if (hasMusic) append(" Imported music track mixed.")
-                if (audioCfg.silentExport) append(" Exported silently (no audio track).")
-                if (needsScale || reqFps > 0) append(" Conventional scaling/FPS conversion (AI super-res/interpolation reserved for Phase 4).")
+                if (needsOrigAudioDsp) append(" Real PCM audio processing applied (global output-timeline fades).")
+                if (plan.audioPolicy == AudioPolicy.ORIGINAL_PLUS_MUSIC && plan.preventClipping) {
+                    append(" Mix headroom (${"%.0f".format(plan.mixHeadroomGain * 100)}%) + per-stem soft limiter applied (no post-mix mastering limiter inside Media3).")
+                }
+                plan.scalingDisclosure?.let { append(" $it") }
+                plan.fpsDisclosure?.let { append(" $it") }
+                codecFallbackNote?.let { append(" $it") }
+                if (plan.warnings.isNotEmpty()) append(" Warnings: ${plan.warnings.joinToString(" ")}")
             }
 
             Result.success(
@@ -470,9 +495,9 @@ class VideoEditingEngine(private val context: Context) {
                     fps = verified.fps,
                     bitrateBps = verified.bitrateBps,
                     videoCodec = verified.videoCodec,
-                    burnedInColorGrade = hasColorGrade,
+                    burnedInColorGrade = plan.hasColorGrade,
                     burnedInTextCount = activeTextLayers.size,
-                    audioProcessed = needsOrigAudioDsp || audioCfg.silentExport,
+                    audioProcessed = needsOrigAudioDsp || !includeOrigAudio,
                     hasMixedMusic = hasMusic
                 )
             )
@@ -499,88 +524,19 @@ class VideoEditingEngine(private val context: Context) {
         originalAudio: AudioAnalysisResult?,
         scoreTarget: Double,
         inspector: VideoInspectionEngine,
+        resolvedPlan: ResolvedRenderPlan? = null,
         onProgress: (String) -> Unit = {}
-    ): Result<ExportInspectionComparison> = withContext(Dispatchers.IO) {
-        runCatching {
-            val file = File(exportedFilePath)
-            if (!file.exists() || file.length() == 0L) {
-                throw IllegalStateException("Exported MP4 file is missing or empty.")
-            }
-            val uri = Uri.fromFile(file)
-            onProgress("Inspecting exported MP4 metadata...")
-            val expMeta = inspector.extractMetadata(uri, file.name, file.length())
-
-            onProgress("Running Phase 2 frame check on exported MP4...")
-            val extraction = inspector.decodeAndInspectFramesSequentially(
-                uri = uri,
-                metadata = expMeta,
-                projectId = "verify_${file.nameWithoutExtension}",
-                samplingOption = SamplingOption.FPS_2,
-                inspectAllFrames = false,
-                maxSavedThumbnails = 6
-            )
-            val expTemporal = extraction.temporalSummary
-            val expMetaChecked = extraction.updatedMetadata
-
-            onProgress("Checking exported audio integrity...")
-            val expAudio = inspector.analyzeAudio(uri, expMetaChecked.durationMs, expMetaChecked.hasAudio)
-
-            val checksPassed = mutableListOf<String>()
-            val defects = mutableListOf<String>()
-
-            val integrityOk = expMetaChecked.durationMs > 0L && expMetaChecked.effectiveWidth > 0 && expMetaChecked.effectiveHeight > 0
-            if (integrityOk) checksPassed.add("Valid playable MP4 (${expMetaChecked.effectiveWidth}×${expMetaChecked.effectiveHeight}, ${formatTimecode(expMetaChecked.durationMs)})")
-            else defects.add("Exported MP4 failed basic decode integrity check.")
-
-            if (expMetaChecked.measuredBlackFrames == 0) checksPassed.add("No black frames detected in sampled export")
-            else defects.add("${expMetaChecked.measuredBlackFrames} black frame(s) detected in exported MP4")
-
-            if ((expTemporal?.frozenSegmentsCount ?: 0) == 0) checksPassed.add("No extended frozen segments detected")
-            else defects.add("${expTemporal?.frozenSegmentsCount} frozen segment(s) remain in exported MP4")
-
-            if ((expTemporal?.flickerEventCount ?: 0) == 0) checksPassed.add("No temporal luminance flicker spikes detected")
-            else defects.add("${expTemporal?.flickerEventCount} flicker spike(s) detected")
-
-            val audioSyncStatus = when {
-                !expMetaChecked.hasAudio -> "Silent export (no audio track)"
-                expAudio.durationMs > 0L && abs(expAudio.durationMs - expMetaChecked.durationMs) <= 250L -> {
-                    checksPassed.add("Audio/video track duration aligned within 250ms")
-                    "Aligned (Δ ${abs(expAudio.durationMs - expMetaChecked.durationMs)}ms)"
-                }
-                else -> {
-                    defects.add("Audio/video duration delta exceeds 250ms (${abs(expAudio.durationMs - expMetaChecked.durationMs)}ms)")
-                    "Duration drift (Δ ${abs(expAudio.durationMs - expMetaChecked.durationMs)}ms)"
-                }
-            }
-
-            if (expAudio.hasAudio && (expAudio.clippingPct ?: 0.0) <= 0.1) {
-                checksPassed.add("Audio peaks clean (clipping ${"%.2f".format(expAudio.clippingPct ?: 0.0)}%)")
-            } else if (expAudio.hasAudio) {
-                defects.add("Exported audio shows ${"%.2f".format(expAudio.clippingPct ?: 0.0)}% clipped samples")
-            }
-
-            val unsupported = listOf(
-                "Local post-export check does not re-run Gemini cloud scoring automatically (avoids extra API cost).",
-                "Target ${"%.1f".format(scoreTarget)}/10 requires user-triggered Phase 2 AI re-analysis on the exported MP4.",
-                "Lip-sync alignment and face-embedding identity % are not verified locally."
-            )
-
-            ExportInspectionComparison(
-                exportedFilePath = exportedFilePath,
-                integrityVerified = integrityOk,
-                originalMeta = originalMeta,
-                exportedMeta = expMetaChecked,
-                originalTemporal = originalTemporal,
-                exportedTemporal = expTemporal,
-                originalAudio = originalAudio,
-                exportedAudio = expAudio,
-                scoreTarget = scoreTarget,
-                audioSyncStatus = audioSyncStatus,
-                checksPassed = checksPassed,
-                remainingDefects = defects,
-                unsupportedMeasurements = unsupported
-            )
-        }
+    ): Result<ExportInspectionComparison> = runCatching {
+        ExportVerificationEngine.verifyExportedFile(
+            exportedFilePath = exportedFilePath,
+            plan = resolvedPlan,
+            originalMeta = originalMeta,
+            originalTemporal = originalTemporal,
+            originalAudio = originalAudio,
+            scoreTarget = scoreTarget,
+            inspector = inspector,
+            onProgress = onProgress
+        )
     }
 
     private data class VerifiedBasicMeta(
@@ -658,13 +614,22 @@ class VideoEditingEngine(private val context: Context) {
         sourceUri: Uri,
         projectName: String,
         editPlan: EditPlan,
+        resolvedPlan: ResolvedRenderPlan? = null,
         onProgress: (String) -> Unit = {}
     ): Result<ExportResult> = withContext(Dispatchers.IO) {
         val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
         val safeName = projectName.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(32).ifBlank { "ruhi_noir_reel" }
         val outFile = File(exportDir, "${safeName}_edited_${System.currentTimeMillis()}.mp4")
         var succeeded = false
-        var actualStartMs = editPlan.trimStartMs.coerceAtLeast(0L)
+        val firstSeg = resolvedPlan?.segments?.firstOrNull()
+        val reqStartMs = firstSeg?.sourceStartMs ?: editPlan.trimStartMs.coerceAtLeast(0L)
+        val reqEndMs = firstSeg?.sourceEndMs ?: editPlan.trimEndMs
+        val keepAudio = if (resolvedPlan != null) {
+            resolvedPlan.audioPolicy == AudioPolicy.ORIGINAL_ONLY || resolvedPlan.audioPolicy == AudioPolicy.ORIGINAL_PLUS_MUSIC
+        } else {
+            !editPlan.muteAudio && !editPlan.audioConfig.silentExport && editPlan.audioConfig.preserveOriginalAudio
+        }
+        var actualStartMs = reqStartMs
 
         try {
             onProgress("Opening source stream...")
@@ -677,7 +642,7 @@ class VideoEditingEngine(private val context: Context) {
                 val indexMap = mutableMapOf<Int, Int>()
                 var videoSrcTrack = -1
                 var bufferSize = 256 * 1024
-                val rotationHint = editPlan.rotationDegrees
+                val rotationHint = resolvedPlan?.requestedRotationDegrees ?: editPlan.rotationDegrees
 
                 muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
@@ -694,7 +659,7 @@ class VideoEditingEngine(private val context: Context) {
                     val format = extractor.getTrackFormat(i)
                     val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
                     val isVideo = mime.startsWith("video/") && videoSrcTrack == -1
-                    val isAudio = mime.startsWith("audio/") && !editPlan.muteAudio && !editPlan.audioConfig.silentExport
+                    val isAudio = mime.startsWith("audio/") && keepAudio
                     if (isVideo || isAudio) {
                         if (isVideo) videoSrcTrack = i
                         extractor.selectTrack(i)
@@ -711,8 +676,8 @@ class VideoEditingEngine(private val context: Context) {
                     throw IllegalStateException("No compatible video/audio tracks found for MP4 muxing.")
                 }
 
-                val startUs = (editPlan.trimStartMs.coerceAtLeast(0L)) * 1000L
-                val endUs = if (editPlan.trimEndMs > editPlan.trimStartMs) editPlan.trimEndMs * 1000L else Long.MAX_VALUE
+                val startUs = reqStartMs * 1000L
+                val endUs = if (reqEndMs > reqStartMs) reqEndMs * 1000L else Long.MAX_VALUE
                 val expectedSpanUs = (if (endUs != Long.MAX_VALUE) endUs - startUs else 0L).coerceAtLeast(1L)
 
                 onProgress("Muxing lossless MP4 (0%)...")
@@ -842,10 +807,11 @@ class VideoEditingEngine(private val context: Context) {
         runCatching {
             val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
             val file = File(exportDir, "ruhi_noir_report_${report.projectId.take(8)}.pdf")
+            val sections = buildPdfReportLines(report)
             val doc = PdfDocument()
             try {
-                val pageInfo = PdfDocument.PageInfo.Builder(595, 842, 1).create()
-                var page = doc.startPage(pageInfo)
+                var pageNumber = 1
+                var page = doc.startPage(PdfDocument.PageInfo.Builder(595, 842, pageNumber).create())
                 var canvas = page.canvas
 
                 val titlePaint = Paint().apply { textSize = 18f; isFakeBoldText = true; color = android.graphics.Color.BLACK }
@@ -856,22 +822,37 @@ class VideoEditingEngine(private val context: Context) {
                 fun newPageIfNeeded(needed: Float = 24f) {
                     if (y + needed > 800f) {
                         doc.finishPage(page)
-                        val info = PdfDocument.PageInfo.Builder(595, 842, doc.pages.size + 1).create()
-                        page = doc.startPage(info)
+                        pageNumber++
+                        page = doc.startPage(PdfDocument.PageInfo.Builder(595, 842, pageNumber).create())
                         canvas = page.canvas
                         y = 44f
                     }
                 }
 
-                fun drawWrapped(text: String, paint: Paint, maxWidth: Float = 510f, lineHeight: Float = 14f) {
-                    text.split('\n').forEach { paragraph ->
+                fun wrapLongToken(token: String, paint: Paint, maxWidth: Float): List<String> {
+                    if (paint.measureText(token) <= maxWidth) return listOf(token)
+                    val chunks = mutableListOf<String>()
+                    var start = 0
+                    while (start < token.length) {
+                        var end = token.length
+                        while (end > start + 1 && paint.measureText(token.substring(start, end)) > maxWidth) {
+                            end--
+                        }
+                        chunks.add(token.substring(start, end))
+                        start = end
+                    }
+                    return chunks
+                }
+
+                fun drawWrapped(rawText: String, paint: Paint, maxWidth: Float = 510f, lineHeight: Float = 14f) {
+                    rawText.split('\n').forEach { paragraph ->
                         if (paragraph.isBlank()) {
                             y += lineHeight * 0.5f
                             return@forEach
                         }
-                        val words = paragraph.trim().split(Regex("\\s+"))
+                        val tokens = paragraph.trim().split(Regex("\\s+")).flatMap { wrapLongToken(it, paint, maxWidth) }
                         var line = ""
-                        for (w in words) {
+                        for (w in tokens) {
                             val candidate = if (line.isEmpty()) w else "$line $w"
                             if (paint.measureText(candidate) > maxWidth && line.isNotEmpty()) {
                                 newPageIfNeeded(lineHeight)
@@ -890,34 +871,20 @@ class VideoEditingEngine(private val context: Context) {
                     }
                 }
 
-                canvas.drawText("RUHI NOIR — REEL INTELLIGENCE PRO", 40f, y, titlePaint)
-                y += 22f
-                drawWrapped("File: ${report.metadata.displayName}  |  Mode: ${report.analysisMode.title}  |  Model: ${report.modelUsed}", bodyPaint)
-                drawWrapped("Score: ${"%.2f".format(report.overallWeightedScore)} / 10  |  Verdict: ${report.verdict.label}", headPaint)
-                drawWrapped("Resolution: ${report.metadata.effectiveWidth}×${report.metadata.effectiveHeight} (${report.metadata.displayAspectRatio})  |  Duration: ${formatTimecode(report.metadata.durationMs)}  |  FPS: ${report.metadata.averageFps?.let { "%.2f".format(it) } ?: "N/A"}", bodyPaint)
-                y += 10f
-
-                drawWrapped("Executive Summary", headPaint)
-                drawWrapped(report.executiveSummary, bodyPaint)
-                y += 8f
-
-                drawWrapped("Category Scores", headPaint)
-                report.categoryScores.forEach { cat ->
-                    val sTxt = cat.score?.let { "%.1f / 10".format(it) } ?: "N/A"
-                    drawWrapped("${cat.label} (${"%.0f".format(cat.weightPercent)}%): $sTxt — ${cat.confidence}", bodyPaint)
-                }
-                y += 8f
-
-                if (report.issues.isNotEmpty()) {
-                    drawWrapped("Timestamped Issues (${report.issues.size})", headPaint)
-                    report.issues.forEach { iss ->
-                        drawWrapped("[${iss.severity.label}] ${formatTimecode(iss.startMs)}–${formatTimecode(iss.endMs)} • ${iss.category}: ${iss.description} | Fix: ${iss.recommendedSolution}", bodyPaint)
+                sections.forEach { (kind, text) ->
+                    when (kind) {
+                        "title" -> {
+                            canvas.drawText(text, 40f, y, titlePaint)
+                            y += 22f
+                        }
+                        "head" -> {
+                            y += 6f
+                            newPageIfNeeded(24f)
+                            drawWrapped(text, headPaint)
+                        }
+                        else -> drawWrapped(text, bodyPaint)
                     }
-                    y += 8f
                 }
-
-                drawWrapped("Detailed Report", headPaint)
-                drawWrapped(report.detailedReport, bodyPaint)
 
                 doc.finishPage(page)
                 FileOutputStream(file).use { doc.writeTo(it) }
@@ -926,6 +893,79 @@ class VideoEditingEngine(private val context: Context) {
                 runCatching { doc.close() }
             }
         }
+    }
+
+    internal fun buildPdfReportLines(report: AnalysisReport): List<Pair<String, String>> {
+        fun clean(s: String) = WeightedScoringEngine.sanitizeReportText(s)
+        val out = mutableListOf<Pair<String, String>>()
+        out.add("title" to "RUHI NOIR — REEL INTELLIGENCE PRO")
+        val presetPart = if (report.processingPresetLabel.isNotBlank()) "  |  Preset: ${report.processingPresetLabel}" else ""
+        out.add("body" to "File: ${clean(report.metadata.displayName)}  |  Mode: ${report.analysisMode.title}$presetPart  |  Language: ${report.reportLanguage.label}  |  Model: ${report.modelUsed}")
+        out.add("head" to "Score: ${"%.2f".format(report.overallWeightedScore)} / 10 (Target ${"%.1f".format(report.minAcceptableScore)})  |  Verdict: ${report.verdict.label}")
+        out.add("body" to "Verdict Reason: ${clean(report.verdictReason)}")
+        if (report.scoreBasedRecommendation || report.scoreShortfallSummary.isNotBlank()) {
+            val prefix = if (report.scoreBasedRecommendation) "Score-based recommendation — " else "Weighted shortfalls — "
+            out.add("body" to clean("$prefix${report.scoreShortfallSummary}"))
+        }
+        out.add("body" to "Resolution: ${report.metadata.effectiveWidth}×${report.metadata.effectiveHeight} (${report.metadata.displayAspectRatio})  |  Duration: ${formatTimecode(report.metadata.durationMs)}  |  FPS: ${report.metadata.averageFps?.let { "%.2f".format(it) } ?: "N/A"}")
+
+        out.add("head" to "Inspection Coverage & Transparency")
+        out.add("body" to "Estimated Source Frames: ${report.coverage.totalSourceFramesEstimated ?: "Unknown"}  |  Local CV Inspected: ${report.coverage.cvEvaluatedFrames}  |  Saved Thumbnails: ${report.coverage.extractedFrames}  |  Skipped: ${report.coverage.skippedFrames}  |  Gemini Submitted: ${report.coverage.geminiEvaluatedFrames}")
+        out.add("body" to "Decoder: ${report.coverage.decoderUsed}  |  Fallback Used: ${report.coverage.decoderFallbackUsed}  |  Truncated: ${report.coverage.decodeTruncated}  |  Approx Seek Frames: ${report.coverage.approximateFrameCount}")
+        report.coverage.decoderFallbackReason?.let { out.add("body" to "Decoder Fallback Reason: ${clean(it)}") }
+        if (report.coverage.geminiSubmittedTimestampsMs.isNotEmpty()) {
+            out.add("body" to "Gemini Submitted Timestamps: " + report.coverage.geminiSubmittedTimestampsMs.joinToString(", ") { formatTimecode(it) })
+        }
+        out.add("body" to "Identity Verification: ${clean(report.identityVerificationStatus)}")
+        out.add("body" to "Lip-Sync Status: ${clean(report.lipSyncVerificationStatus)}")
+        if (report.audioQualityLimitations.isNotBlank()) {
+            out.add("body" to "Audio Limitations: ${clean(report.audioQualityLimitations)}")
+        }
+
+        out.add("head" to "Executive Summary")
+        out.add("body" to clean(report.executiveSummary))
+
+        out.add("head" to "Category Scores & Rationales")
+        report.categoryScores.forEach { cat ->
+            val sTxt = if (cat.applicable && cat.score != null) "%.1f / 10".format(cat.score) else "N/A"
+            out.add("body" to "${cat.label} (${"%.0f".format(cat.weightPercent)}%): $sTxt — Conf: ${cat.confidence}")
+            if (cat.summary.isNotBlank()) out.add("body" to "  ${clean(cat.summary)}")
+        }
+
+        if (report.cutReviews.isNotEmpty()) {
+            val totalCuts = report.temporalSummary?.totalSceneCutCount ?: report.cutReviews.size
+            val truncNote = if (report.temporalSummary?.sceneCutListTruncated == true) " (list truncated)" else ""
+            out.add("head" to "Measured Cuts & Continuity Reviews (${report.cutReviews.size} reviewed / $totalCuts total$truncNote)")
+            report.cutReviews.forEach { cut ->
+                val pairStr = "before=${cut.beforeTimestampMs?.let { formatTimecode(it) } ?: "unavailable"}, after=${formatTimecode(cut.afterTimestampMs)}, pairAvailable=${cut.pairAvailable}"
+                out.add("body" to clean("Cut #${cut.cutIndex + 1} @${formatTimecode(cut.cutTimestampMs)} [$pairStr] — ${cut.classification} (Conf: ${cut.confidence}, ${if (cut.submittedToGemini) "Gemini" else "Local"}, ${cut.retrievalAccuracy}): ${cut.observation} | Fix: ${cut.recommendedFix}"))
+            }
+        }
+
+        if (report.issues.isNotEmpty()) {
+            out.add("head" to "Timestamped Issues (${report.issues.size})")
+            report.issues.forEach { iss ->
+                out.add("body" to clean("[${iss.severity.label}] ${formatTimecode(iss.startMs)}–${formatTimecode(iss.endMs)} • ${iss.category}: ${iss.description} | Fix: ${iss.recommendedSolution}"))
+            }
+        }
+
+        if (report.prioritizedEditPlan.isNotEmpty()) {
+            out.add("head" to "Prioritized Editing Plan")
+            report.prioritizedEditPlan.forEachIndexed { idx, step ->
+                out.add("body" to clean("${idx + 1}. $step"))
+            }
+        }
+
+        out.add("head" to "Detailed Multi-Discipline Audit")
+        out.add("body" to clean(report.detailedReport))
+        if (report.photorealismNotes.isNotBlank()) out.add("body" to "Photorealism: ${clean(report.photorealismNotes)}")
+        if (report.characterConsistencyNotes.isNotBlank()) out.add("body" to "Character Continuity: ${clean(report.characterConsistencyNotes)}")
+        if (report.anatomyPhysicsNotes.isNotBlank()) out.add("body" to "Anatomy & Physics: ${clean(report.anatomyPhysicsNotes)}")
+        if (report.cameraCinematographyNotes.isNotBlank()) out.add("body" to "Camera & Cinematography: ${clean(report.cameraCinematographyNotes)}")
+        if (report.colorGradingRecommendations.isNotBlank()) out.add("body" to "Colour Grading: ${clean(report.colorGradingRecommendations)}")
+        if (report.audioDialogueNotes.isNotBlank()) out.add("body" to "Audio & Dialogue: ${clean(report.audioDialogueNotes)}")
+        if (report.apiUsageNote.isNotBlank()) out.add("body" to clean(report.apiUsageNote))
+        return out
     }
 
     companion object {

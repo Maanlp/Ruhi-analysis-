@@ -463,6 +463,13 @@ fun AnalyzeVideoScreen(
                                 modifier = Modifier.fillMaxWidth().padding(10.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
+                                Text(
+                                    "Mode: ${report.analysisMode.title}" +
+                                        (if (report.processingPresetLabel.isNotBlank()) " • Preset: ${report.processingPresetLabel}" else "") +
+                                        " • Est. source frames: ${report.coverage.totalSourceFramesEstimated ?: "Unknown"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween
@@ -479,10 +486,38 @@ fun AnalyzeVideoScreen(
                                     )
                                 }
                                 Text(
-                                    "Decoder: ${report.coverage.decoderUsed} • Time: ${"%.2f".format(report.coverage.processingTimeMs / 1000.0)}s",
+                                    "Decoder: ${report.coverage.decoderUsed} • Time: ${"%.2f".format(report.coverage.processingTimeMs / 1000.0)}s" +
+                                        (if (report.coverage.approximateFrameCount > 0) " • Approx seek: ${report.coverage.approximateFrameCount}" else ""),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (report.coverage.geminiSubmittedTimestampsMs.isNotEmpty()) {
+                                    Text(
+                                        "Gemini submitted timestamps: " + report.coverage.geminiSubmittedTimestampsMs.joinToString(", ") { formatTimecode(it) },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (report.coverage.decoderFallbackUsed || report.coverage.decodeTruncated) {
+                                    Text(
+                                        buildList {
+                                            if (report.coverage.decoderFallbackUsed) add("Decoder fallback used${report.coverage.decoderFallbackReason?.let { ": $it" } ?: ""}")
+                                            if (report.coverage.decodeTruncated) add("Decode truncated before EOS")
+                                        }.joinToString(" • "),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = VerdictAmber
+                                    )
+                                }
+                                if (report.coverage.cutPairCountTotal > 0) {
+                                    Text(
+                                        "Cut pairs: ${report.coverage.cutPairCountIncluded}/${report.coverage.cutPairCountTotal} reviewed by Gemini" +
+                                            if (report.coverage.uncoveredCutTimestampsMs.isNotEmpty()) {
+                                                " • Uncovered: " + report.coverage.uncoveredCutTimestampsMs.joinToString(", ") { formatTimecode(it) }
+                                            } else "",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (report.coverage.uncoveredCutTimestampsMs.isNotEmpty()) VerdictAmber else VerdictEmerald
+                                    )
+                                }
                                 Text(
                                     "Identity: ${report.identityVerificationStatus}",
                                     style = MaterialTheme.typography.labelSmall,
@@ -493,7 +528,35 @@ fun AnalyzeVideoScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = VerdictAmber
                                 )
+                                if (report.audioQualityLimitations.isNotBlank()) {
+                                    Text(
+                                        "Audio Limits: ${report.audioQualityLimitations}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
+                        }
+
+                        if (report.scoreBasedRecommendation) {
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = VerdictAmber.copy(alpha = 0.14f)
+                            ) {
+                                Text(
+                                    "Score-based recommendation (no Critical/Major issue logged). " +
+                                        if (report.scoreShortfallSummary.isNotBlank()) "Largest weighted shortfalls: ${report.scoreShortfallSummary}." else "Check weighted category scores below.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.fillMaxWidth().padding(10.dp)
+                                )
+                            }
+                        } else if (report.scoreShortfallSummary.isNotBlank() && report.overallWeightedScore < minAcceptableScore) {
+                            Text(
+                                "Largest weighted shortfalls below ${"%.1f".format(minAcceptableScore)}: ${report.scoreShortfallSummary}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
 
                         Text("Executive Summary", style = MaterialTheme.typography.titleMedium)
@@ -529,7 +592,11 @@ fun AnalyzeVideoScreen(
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 MetricTile("Duplicates", "${ts.duplicateFramesCount}", Modifier.weight(1f))
                                 MetricTile("Blur Frames", "${ts.blurryFrameCount}", Modifier.weight(1f))
-                                MetricTile("Scene Cuts", "${ts.sceneCutTimestampsMs.size}", Modifier.weight(1f))
+                                MetricTile(
+                                    "Scene Cuts",
+                                    if (ts.sceneCutListTruncated) "${ts.totalSceneCutCount}+" else "${ts.totalSceneCutCount}",
+                                    Modifier.weight(1f)
+                                )
                             }
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 MetricTile("Avg Noise", "%.2f".format(ts.avgNoiseEstimate), Modifier.weight(1f))
@@ -540,6 +607,55 @@ fun AnalyzeVideoScreen(
                                 Text("ANALYSIS LIMITATIONS", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                                 ts.limitations.forEach { lim ->
                                     Text("• $lim", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Cut & Continuity Review Card (every measured cut retained separately from creative judgments)
+            if (report.cutReviews.isNotEmpty()) {
+                item {
+                    StudioCard {
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SectionHeader("Cut & Continuity Review (${report.cutReviews.size})", "Measured cuts kept separately — tap to inspect in Frame Inspector")
+                            report.cutReviews.forEach { cut ->
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    modifier = Modifier.fillMaxWidth().clickable { onJumpToIssue(cut.cutTimestampMs) }
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Text(
+                                                "Cut #${cut.cutIndex + 1} • ${formatTimecode(cut.cutTimestampMs)} (pair: ${cut.beforeTimestampMs?.let { formatTimecode(it) } ?: "N/A"} → ${formatTimecode(cut.afterTimestampMs)})",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text(
+                                                when (cut.classification) {
+                                                    "deliberate_cut" -> "Deliberate"
+                                                    "possible_continuity_jump" -> "Check Jump"
+                                                    "pending_review" -> "Pending"
+                                                    else -> "Unclear"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = when (cut.classification) {
+                                                    "deliberate_cut" -> VerdictEmerald
+                                                    "possible_continuity_jump" -> VerdictAmber
+                                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                }
+                                            )
+                                        }
+                                        Text(cut.observation, style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            "Conf: ${cut.confidence} • ${if (cut.submittedToGemini) "Gemini reviewed" else "Local only"} • Fix: ${cut.recommendedFix}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
                         }

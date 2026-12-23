@@ -134,7 +134,8 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
 
     var showMoreSheet by remember { mutableStateOf(false) }
     var pendingRefCategory by remember { mutableStateOf<ReferenceCategory?>(null) }
-    var pendingRefAuthorized by remember { mutableStateOf(true) }
+    var pendingRefAuthorized by remember { mutableStateOf(false) }
+    var pendingSaveMp4Path by remember { mutableStateOf<String?>(null) }
 
     val videoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -178,6 +179,22 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
         } else {
             viewModel.setPendingModelSlot(null)
         }
+    }
+
+    val saveMp4Launcher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("video/mp4")
+    ) { destUri ->
+        val srcPath = pendingSaveMp4Path
+        if (destUri != null && !srcPath.isNullOrBlank()) {
+            viewModel.saveExportedMp4ToUri(srcPath, destUri)
+        }
+        pendingSaveMp4Path = null
+    }
+
+    val launchSaveMp4: (String) -> Unit = { path ->
+        pendingSaveMp4Path = path
+        val suggestedName = java.io.File(path).name.ifBlank { "ruhi_noir_export.mp4" }
+        saveMp4Launcher.launch(suggestedName)
     }
 
     val launchVideoPicker = {
@@ -462,7 +479,13 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
                                 StudioDestination.REFERENCES -> CharacterReferencesScreen(
                                     references = references,
                                     ruhiNoirMode = uiState.ruhiNoirMode,
+                                    sendReferencesOptIn = settings.sendReferencesToGeminiOptIn,
+                                    pinnedPrimaryFaceRefId = settings.pinnedPrimaryFaceRefId,
+                                    pinnedPrimaryBodyRefId = settings.pinnedPrimaryBodyRefId,
                                     onModeSwitch = viewModel::setRuhiNoirMode,
+                                    onToggleSendReferencesOptIn = viewModel::toggleSendReferencesOptIn,
+                                    onTogglePinFace = viewModel::togglePinPrimaryFaceRef,
+                                    onTogglePinBody = viewModel::togglePinPrimaryBodyRef,
                                     onPickReference = { cat, auth ->
                                         pendingRefCategory = cat
                                         pendingRefAuthorized = auth
@@ -478,6 +501,8 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
                                     exportedFilePath = uiState.latestExport?.filePath,
                                     exportComparison = uiState.latestComparison,
                                     latestEnhancement = uiState.latestEnhancement,
+                                    editPlan = uiState.editPlan,
+                                    sourceMeta = uiState.currentMetadata,
                                     onNavigate = viewModel::navigate
                                 )
 
@@ -487,12 +512,14 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
                                     onPickMusic = { musicImportPicker.launch("audio/*") },
                                     onClearMusic = viewModel::clearBackgroundMusic,
                                     onUpdateEditPlan = viewModel::updateEditPlan,
+                                    onUndoEditPlan = viewModel::undoEditPlan,
                                     onAutoImprove = viewModel::applyAutoImprovePlan,
                                     onToggleProposal = viewModel::toggleProposedAction,
                                     onApplyApprovedProposals = viewModel::applyApprovedProposedActions,
                                     onExportMp4 = viewModel::exportEditedMp4,
                                     onCancelExport = viewModel::cancelExport,
                                     onShareExport = { path -> viewModel.shareFile(path, "video/mp4", "Share Exported MP4") },
+                                    onSaveExportMp4 = launchSaveMp4,
                                     onUpdateEnhancementConfig = viewModel::updateEnhancementConfig,
                                     onRefreshDeviceProfile = viewModel::refreshDeviceProfile,
                                     onImportModel = { slot ->
@@ -526,6 +553,7 @@ private fun RuhiNoirStudioApp(viewModel: StudioViewModel) {
                                 StudioDestination.HISTORY -> ProjectHistoryScreen(
                                     projects = projects,
                                     minAcceptableScore = settings.minAcceptableScore,
+                                    onRestoreProject = viewModel::restoreProjectById,
                                     onDeleteProject = viewModel::deleteProject,
                                     onClearAllData = viewModel::clearAllLocalData,
                                     onNavigate = viewModel::navigate

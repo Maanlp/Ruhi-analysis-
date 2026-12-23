@@ -336,7 +336,8 @@ class TextLayerBitmapOverlay(
 class RuhiAudioProcessor(
     private val config: AudioEditConfig,
     private val totalDurationMs: Long,
-    private val normalizeGain: Float = 1f
+    private val normalizeGain: Float = 1f,
+    private val globalStartOffsetMs: Long = 0L
 ) : BaseAudioProcessor() {
 
     private var samplesPerChannelProcessed = 0L
@@ -352,6 +353,7 @@ class RuhiAudioProcessor(
         }
         sampleRateHz = inputAudioFormat.sampleRate.coerceAtLeast(8000)
         channelCount = inputAudioFormat.channelCount.coerceAtLeast(1)
+        samplesPerChannelProcessed = (globalStartOffsetMs.coerceAtLeast(0L) * sampleRateHz) / 1000L
         hpState = FloatArray(channelCount)
         hpPrevIn = FloatArray(channelCount)
         return inputAudioFormat
@@ -397,7 +399,7 @@ class RuhiAudioProcessor(
 
     @Deprecated("Overrides deprecated member in BaseAudioProcessor")
     override fun onFlush() {
-        samplesPerChannelProcessed = 0L
+        samplesPerChannelProcessed = (globalStartOffsetMs.coerceAtLeast(0L) * sampleRateHz) / 1000L
         hpState?.fill(0f)
         hpPrevIn?.fill(0f)
     }

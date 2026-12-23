@@ -37,17 +37,81 @@ data class SynthesizedFrameResult(
 )
 
 /**
+ * One exact frame slot on the output presentation timestamp grid.
+ */
+data class TargetFrameSlot(
+    val outputIndex: Int,
+    val targetPtsUs: Long,
+    val prevSourceIndex: Int,
+    val nextSourceIndex: Int,
+    val alpha: Float,
+    val isExactSource: Boolean
+)
+
+/**
  * Genuine Motion-Aware Frame Interpolation Engine (Classical Block-Matching Optical Flow).
  *
  * IMPORTANT HONESTY NOTE:
+ * - Uses an exact target presentation-timestamp grid over the intended output duration
+ *   (supports CFR & VFR source timestamps; 10s 24→60fps yields ~600 frames, never 718).
  * - Synthesizes intermediate frames via real SAD block-matching motion estimation and
- *   bidirectional motion-compensated warping (NEVER simple frame duplication or dropping!).
- * - Protects anatomy/hands/hair with scene-cut detection and occlusion confidence fallbacks.
+ *   bidirectional motion-compensated warping.
+ * - Protects anatomy/hands/hair with scene-cut detection (zero blending across cuts)
+ *   and occlusion confidence fallbacks.
  * - Explicitly labeled as Classical Block-Matching CV, NOT neural RIFE/DAIN.
  */
 object MotionAwareFrameInterpolator {
 
     const val METHOD_LABEL = "Block-Matching Motion-Compensated CV (not neural RIFE)"
+    const val MAX_STREAM_OUTPUT_FRAMES = 18_000 // Explicit safety refusal (>5 min @ 60fps); never silently truncates
+
+    /**
+     * Pure-Kotlin target presentation timestamp grid builder.
+     * Maps every output timestamp t_k = k * (1_000_000 / targetFps) onto bracketing source frames
+     * with exact fractional interpolation alpha in [0, 1]. Handles CFR, VFR, and end-frame hold.
+     */
+    fun buildTargetPtsGrid(
+        sourceTimestampsUs: List<Long>,
+        targetFps: Double,
+        intendedDurationUs: Long
+    ): List<TargetFrameSlot> {
+        require(targetFps.isFinite() && targetFps > 0.0) { "targetFps must be positive and finite." }
+        if (sourceTimestampsUs.isEmpty() || intendedDurationUs <= 0L) return emptyList()
+
+        val sorted = sourceTimestampsUs.sorted()
+        val lastSrcIdx = sorted.lastIndex
+        val frameStepUs = 1_000_000.0 / targetFps
+        val totalOutputFrames = ((intendedDurationUs.toDouble() * targetFps) / 1_000_000.0).roundToInt().coerceAtLeast(1)
+        val slots = ArrayList<TargetFrameSlot>(totalOutputFrames)
+
+        var prevCursor = 0
+        for (k in 0 until totalOutputFrames) {
+            val tUs = (k * frameStepUs).toLong().coerceIn(0L, intendedDurationUs)
+            while (prevCursor < lastSrcIdx && sorted[prevCursor + 1] <= tUs) {
+                prevCursor++
+            }
+            val nextIdx = (prevCursor + 1).coerceAtMost(lastSrcIdx)
+            val prevPts = sorted[prevCursor]
+            val nextPts = sorted[nextIdx]
+
+            when {
+                tUs <= sorted.first() -> slots.add(TargetFrameSlot(k, tUs, 0, 0, 0f, isExactSource = true))
+                tUs >= sorted.last() -> slots.add(TargetFrameSlot(k, tUs, lastSrcIdx, lastSrcIdx, 0f, isExactSource = true))
+                prevCursor == nextIdx || nextPts <= prevPts -> {
+                    slots.add(TargetFrameSlot(k, tUs, prevCursor, prevCursor, 0f, isExactSource = true))
+                }
+                else -> {
+                    val alpha = ((tUs - prevPts).toDouble() / (nextPts - prevPts).toDouble()).toFloat().coerceIn(0f, 1f)
+                    when {
+                        alpha <= 0.02f -> slots.add(TargetFrameSlot(k, tUs, prevCursor, prevCursor, 0f, isExactSource = true))
+                        alpha >= 0.98f -> slots.add(TargetFrameSlot(k, tUs, nextIdx, nextIdx, 0f, isExactSource = true))
+                        else -> slots.add(TargetFrameSlot(k, tUs, prevCursor, nextIdx, alpha, isExactSource = false))
+                    }
+                }
+            }
+        }
+        return slots
+    }
 
     /**
      * Pure-Kotlin intermediate frame synthesis between packed ARGB frames [prevPx] and [nextPx].
@@ -206,9 +270,19 @@ object MotionAwareFrameInterpolator {
         val safeSrcFps = sourceFps.coerceIn(5.0, 120.0)
         val safeTargetFps = targetFps.coerceIn(24, 60)
         val safeDurMs = durationMs.coerceAtLeast(200L)
+        val safeDurUs = safeDurMs * 1000L
         val ratio = (safeTargetFps.toDouble() / safeSrcFps).coerceIn(1.0, 4.0)
-        if (ratio <= 1.08) {
+        if (ratio <= 1.05) {
             return@withContext Result.failure(IllegalStateException("Source FPS (${"%.1f".format(safeSrcFps)}) already meets or exceeds target $safeTargetFps FPS."))
+        }
+
+        val expectedOutCount = ((safeDurMs / 1000.0) * safeTargetFps).roundToInt()
+        if (expectedOutCount > MAX_STREAM_OUTPUT_FRAMES) {
+            return@withContext Result.failure(
+                IllegalStateException(
+                    "Interpolation refused before processing: requested $expectedOutCount output frames exceeds the safety limit ($MAX_STREAM_OUTPUT_FRAMES). Trim the clip shorter or choose a lower target FPS."
+                )
+            )
         }
 
         val retriever = MediaMetadataRetriever()
@@ -227,7 +301,7 @@ object MotionAwareFrameInterpolator {
             val effW = if (rot == 90 || rot == 270) rawH else rawW
             val effH = if (rot == 90 || rot == 270) rawW else rawH
 
-            // Keep memory & CPU time practical on mobile hardware while staying crisp (even aligned)
+            // Bounded intermediate resolution keeps streaming memory low; disclosed honestly in report
             val maxSide = when (performanceMode) {
                 PerformanceMode.FAST -> 720
                 PerformanceMode.BALANCED -> 960
@@ -236,6 +310,18 @@ object MotionAwareFrameInterpolator {
             val scale = (maxSide.toFloat() / maxOf(effW, effH).coerceAtLeast(1)).coerceAtMost(1f)
             val w = ensureEven((effW * scale).roundToInt())
             val h = ensureEven((effH * scale).roundToInt())
+            val resDisclosed = if (w != effW || h != effH) {
+                "Intermediate CV working resolution: ${w}×${h} (scaled from ${effW}×${effH}; final output scaling happens in Media3)."
+            } else {
+                "Intermediate CV working resolution: ${w}×${h} (native)."
+            }
+
+            // Read actual source sample PTS timestamps (supports both CFR and VFR clips!)
+            val sourcePtsUs = readSourceVideoTimestampsUs(context, sourceUri, safeSrcFps, safeDurUs)
+            val grid = buildTargetPtsGrid(sourcePtsUs, safeTargetFps.toDouble(), safeDurUs)
+            if (grid.isEmpty()) {
+                throw IllegalStateException("No valid target frame timestamps could be planned for interpolation.")
+            }
 
             val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -255,15 +341,13 @@ object MotionAwareFrameInterpolator {
             muxer = mx
             var videoTrackIdx = -1
             val bufInfo = MediaCodec.BufferInfo()
-
-            val totalSrcFrames = ((safeDurMs / 1000.0) * safeSrcFps).roundToInt().coerceIn(2, 900)
-            val srcStepUs = (1_000_000.0 / safeSrcFps).toLong().coerceAtLeast(1L)
-            val outStepUs = (1_000_000.0 / safeTargetFps).toLong().coerceAtLeast(1L)
+            val outPtsQueue = ArrayDeque<Long>(grid.size + 4)
 
             val prevPx = IntArray(w * h)
             val nextPx = IntArray(w * h)
+            var loadedPrevIdx = -1
+            var loadedNextIdx = -1
             var frameOutIdx = 0
-            var muxedFrameCount = 0L
             var synthCount = 0
             var sceneCuts = 0
             var highMotionTotal = 0
@@ -288,11 +372,12 @@ object MotionAwareFrameInterpolator {
                     } else if (outIdx >= 0) {
                         val encBuf = enc.getOutputBuffer(outIdx)
                         if (encBuf != null && bufInfo.size > 0 && muxerStarted) {
-                            bufInfo.presentationTimeUs = muxedFrameCount * outStepUs
+                            bufInfo.presentationTimeUs = if (outPtsQueue.isNotEmpty()) outPtsQueue.removeFirst() else {
+                                (frameOutIdx * (1_000_000.0 / safeTargetFps)).toLong()
+                            }
                             encBuf.position(bufInfo.offset)
                             encBuf.limit(bufInfo.offset + bufInfo.size)
                             mx.writeSampleData(videoTrackIdx, encBuf, bufInfo)
-                            muxedFrameCount++
                         }
                         enc.releaseOutputBuffer(outIdx, false)
                         if ((bufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
@@ -300,7 +385,8 @@ object MotionAwareFrameInterpolator {
                 }
             }
 
-            fun drawPixelsToSurface(px: IntArray) {
+            fun drawPixelsToSurface(px: IntArray, targetPtsUs: Long) {
+                outPtsQueue.addLast(targetPtsUs)
                 bmp.setPixels(px, 0, w, 0, 0, w, h)
                 val c: Canvas = surf.lockHardwareCanvas()
                 try {
@@ -313,37 +399,53 @@ object MotionAwareFrameInterpolator {
             }
 
             fun readScaledFrameAt(us: Long, dst: IntArray): Boolean {
-                val bmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                     retriever.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, w, h)
                 } else {
                     retriever.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST)
                 } ?: return false
-                val scaled = if (bmp.width == w && bmp.height == h) bmp else Bitmap.createScaledBitmap(bmp, w, h, true)
+                val scaled = if (frame.width == w && frame.height == h) frame else Bitmap.createScaledBitmap(frame, w, h, true)
                 scaled.getPixels(dst, 0, w, 0, 0, w, h)
-                if (scaled !== bmp) scaled.recycle()
-                bmp.recycle()
+                if (scaled !== frame) scaled.recycle()
+                frame.recycle()
                 return true
             }
 
-            if (!readScaledFrameAt(0L, prevPx)) {
-                throw IllegalStateException("Could not decode initial frame for interpolation.")
+            fun ensureLoaded(srcIdx: Int, targetBuf: IntArray): Boolean {
+                val pts = sourcePtsUs.getOrElse(srcIdx) { safeDurUs }
+                return readScaledFrameAt(pts, targetBuf)
             }
-            drawPixelsToSurface(prevPx)
 
-            val subSteps = ratio.roundToInt().coerceIn(2, 4)
-            for (srcIdx in 1 until totalSrcFrames) {
+            for (slot in grid) {
                 coroutineContext.ensureActive()
-                val tUs = (srcIdx * srcStepUs).coerceAtMost(safeDurMs * 1000L)
-                if (!readScaledFrameAt(tUs, nextPx)) continue
-
-                for (s in 1 until subSteps) {
-                    val frac = s.toFloat() / subSteps.toFloat()
+                if (slot.prevSourceIndex != loadedPrevIdx) {
+                    if (slot.prevSourceIndex == loadedNextIdx) {
+                        System.arraycopy(nextPx, 0, prevPx, 0, prevPx.size)
+                        loadedPrevIdx = loadedNextIdx
+                    } else if (ensureLoaded(slot.prevSourceIndex, prevPx)) {
+                        loadedPrevIdx = slot.prevSourceIndex
+                    } else if (loadedPrevIdx == -1) {
+                        throw IllegalStateException("Could not decode initial source frame for interpolation.")
+                    }
+                }
+                if (slot.isExactSource || slot.nextSourceIndex == slot.prevSourceIndex) {
+                    drawPixelsToSurface(prevPx, slot.targetPtsUs)
+                } else {
+                    if (slot.nextSourceIndex != loadedNextIdx) {
+                        if (ensureLoaded(slot.nextSourceIndex, nextPx)) {
+                            loadedNextIdx = slot.nextSourceIndex
+                        } else {
+                            // If next frame fails to decode, hold nearest sharp frame without blending garbage
+                            drawPixelsToSurface(prevPx, slot.targetPtsUs)
+                            continue
+                        }
+                    }
                     val synth = synthesizeIntermediateFrame(
                         prevPx = prevPx,
                         nextPx = nextPx,
                         width = w,
                         height = h,
-                        t = frac,
+                        t = slot.alpha,
                         blockSize = 12,
                         searchRadius = performanceMode.blockSearchRadius
                     )
@@ -352,14 +454,12 @@ object MotionAwareFrameInterpolator {
                     confSum += synth.confidence
                     confCount++
                     synthCount++
-                    drawPixelsToSurface(synth.pixels)
+                    drawPixelsToSurface(synth.pixels, slot.targetPtsUs)
                 }
-                drawPixelsToSurface(nextPx)
-                System.arraycopy(nextPx, 0, prevPx, 0, prevPx.size)
 
-                if (srcIdx % 4 == 0 || srcIdx == totalSrcFrames - 1) {
-                    val prog = srcIdx.toFloat() / (totalSrcFrames - 1).coerceAtLeast(1)
-                    onProgress("Synthesizing intermediate frames ($srcIdx/$totalSrcFrames)...", prog)
+                if (slot.outputIndex % 10 == 0 || slot.outputIndex == grid.lastIndex) {
+                    val prog = (slot.outputIndex + 1).toFloat() / grid.size.coerceAtLeast(1)
+                    onProgress("Interpolating frames (${slot.outputIndex + 1}/${grid.size})...", prog)
                 }
             }
 
@@ -378,17 +478,19 @@ object MotionAwareFrameInterpolator {
             succeeded = true
 
             val avgConf = if (confCount > 0) (confSum / confCount).toFloat() else 1f
+            val measuredOutFps = if (safeDurMs > 0L) (frameOutIdx * 1000.0) / safeDurMs.toDouble() else safeTargetFps.toDouble()
             val note = buildString {
-                append("$synthCount motion-compensated intermediate frame(s) synthesized")
-                if (sceneCuts > 0) append("; $sceneCuts scene-cut guard(s) prevented morphing")
+                append("Exact PTS-grid interpolation: $frameOutIdx output frames (~${"%.1f".format(measuredOutFps)} FPS) over ${"%.2f".format(safeDurMs / 1000.0)}s; ")
+                append("$synthCount motion-compensated frame(s) synthesized")
+                if (sceneCuts > 0) append("; $sceneCuts scene-cut guard(s) prevented blending across cuts")
                 if (highMotionTotal > 0) append("; $highMotionTotal high-motion block fallback(s) prevented warping")
-                append(". Output FPS is capped by mobile encoder & classical CV accuracy.")
+                append(". $resDisclosed")
             }
             Result.success(
                 InterpolationReport(
                     sourceFps = safeSrcFps,
                     targetFps = safeTargetFps,
-                    sourceFrameCount = totalSrcFrames,
+                    sourceFrameCount = sourcePtsUs.size,
                     outputFrameCount = frameOutIdx,
                     synthesizedFrameCount = synthCount,
                     sceneCutGuardsTriggered = sceneCuts,
@@ -411,6 +513,42 @@ object MotionAwareFrameInterpolator {
             runCatching { reusableBmp?.let { if (!it.isRecycled) it.recycle() } }
             runCatching { retriever.release() }
             if (!succeeded) runCatching { if (outFile.exists()) outFile.delete() }
+        }
+    }
+
+    private fun readSourceVideoTimestampsUs(
+        context: Context,
+        sourceUri: Uri,
+        fallbackFps: Double,
+        durationUs: Long
+    ): List<Long> {
+        val ext = MediaExtractor()
+        val ptsList = mutableListOf<Long>()
+        try {
+            ext.setDataSource(context, sourceUri, null)
+            for (i in 0 until ext.trackCount) {
+                val mime = ext.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("video/")) {
+                    ext.selectTrack(i)
+                    while (true) {
+                        val pts = ext.sampleTime
+                        if (pts < 0L) break
+                        if (pts <= durationUs + 100_000L) ptsList.add(pts.coerceAtLeast(0L))
+                        if (!ext.advance()) break
+                    }
+                    break
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            runCatching { ext.release() }
+        }
+        return if (ptsList.size >= 2) {
+            ptsList.distinct().sorted()
+        } else {
+            val stepUs = (1_000_000.0 / fallbackFps.coerceIn(5.0, 120.0)).toLong().coerceAtLeast(1L)
+            val count = ((durationUs.toDouble() / stepUs.toDouble()).roundToInt() + 1).coerceAtLeast(2)
+            (0 until count).map { (it * stepUs).coerceAtMost(durationUs) }.distinct()
         }
     }
 

@@ -9,6 +9,9 @@
         <exclude domain="file" path="refs" />
         <exclude domain="file" path="videos" />
         <exclude domain="file" path="reports" />
+        <exclude domain="database" path="ruhi_noir_studio.db" />
+        <exclude domain="database" path="ruhi_noir_studio.db-wal" />
+        <exclude domain="database" path="ruhi_noir_studio.db-shm" />
         <exclude domain="sharedpref" path="app_check_diagnostics.xml" />
     </cloud-backup>
     <device-transfer>

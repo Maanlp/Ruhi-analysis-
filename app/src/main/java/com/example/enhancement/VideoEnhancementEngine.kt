@@ -16,9 +16,12 @@ import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
+import androidx.media3.effect.ScaleAndRotateTransformation
+import androidx.media3.effect.SpeedChangeEffect
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
@@ -28,19 +31,24 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult as M3ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
+import com.example.domain.AspectRatioPreset
 import com.example.domain.AudioAnalysisResult
+import com.example.domain.AudioPolicy
+import com.example.domain.ColorGradeParams
 import com.example.domain.EditPlan
 import com.example.domain.EnhancementConfig
 import com.example.domain.EnhancementResult
 import com.example.domain.InterpolationReport
 import com.example.domain.LocalTemporalSummary
 import com.example.domain.ModelSlotId
-import com.example.domain.SamplingOption
+import com.example.domain.RenderPlanResolver
 import com.example.domain.ThreeWayComparison
+import com.example.domain.VideoCodecOption
 import com.example.domain.VideoTechnicalMetadata
-import com.example.domain.formatTimecode
 import com.example.media.ColorAndAudioMath
 import com.example.media.ColorGradeGlEffect
+import com.example.media.ExportVerificationEngine
 import com.example.media.RuhiAudioProcessor
 import com.example.media.TextLayerBitmapOverlay
 import com.example.media.VideoEditingEngine
@@ -99,24 +107,39 @@ class VideoEnhancementEngine(
         var succeeded = false
 
         return try {
+            // 0. Guard against fake/uninstalled ONNX Super-Resolution before any processing
+            if (config.enableOnnxSuperRes) {
+                val srStatus = withContext(Dispatchers.IO) { modelRegistry.getStatus(ModelSlotId.SUPER_RESOLUTION) }
+                if (!srStatus.isValidated) {
+                    throw IllegalStateException("ONNX Super-Resolution is enabled, but no validated .onnx SR model is installed on device.")
+                }
+            }
+
+            // 1. Resolve unified render plan FIRST (enforces edits, audio policy, rotation, codec, and rejects invalid timelines)
+            val plan = RenderPlanResolver.resolve(
+                editPlan = editPlan,
+                sourceMeta = sourceMeta,
+                targetResolutionOverride = config.targetResolution
+            )
+            if (!plan.isValid) {
+                throw IllegalStateException(plan.validationErrors.joinToString(" "))
+            }
+
             val profile = withContext(Dispatchers.IO) { DeviceCapabilityProfiler.profile(context) }
             if (profile.thermalThrottled) {
                 thermalWarnings.add("Device thermal state '${profile.thermalStatus}' detected before enhancement.")
             }
-            val (estOutW, estOutH) = ColorAndAudioMath.computeOutputDimensions(
-                sourceMeta?.width ?: 1080,
-                sourceMeta?.height ?: 1920,
-                editPlan.exportSettings.copy(resolution = config.targetResolution)
-            )
+            val srcFps = sourceMeta?.averageFps ?: 30.0
+            val outDurationMs = plan.outputDurationMs.coerceAtLeast(200L)
             val estFps = if (config.enableFrameInterpolation) config.interpolationTargetFps else (sourceMeta?.averageFps?.toInt() ?: 30)
             val hasIntermediate = config.enableOnnxSuperRes ||
-                (config.enableFrameInterpolation && config.interpolationTargetFps > (sourceMeta?.averageFps ?: 30.0) + 2.0)
+                (config.enableFrameInterpolation && config.interpolationTargetFps > srcFps + 2.0)
             val requiredBytes = VideoEditingEngine.estimateRequiredExportBytes(
-                durationMs = (sourceMeta?.durationMs ?: 0L).coerceAtLeast(1000L),
-                width = estOutW,
-                height = estOutH,
+                durationMs = outDurationMs.coerceAtLeast(1000L),
+                width = plan.outputWidth,
+                height = plan.outputHeight,
                 fps = estFps,
-                bitrateMbps = editPlan.exportSettings.bitrateMbps.takeIf { it > 0f },
+                bitrateMbps = plan.requestedBitrateMbps.takeIf { it > 0f },
                 sourceSizeBytes = sourceMeta?.fileSizeBytes ?: 0L,
                 includeIntermediatePass = hasIntermediate
             )
@@ -133,35 +156,89 @@ class VideoEnhancementEngine(
                         "ONNX Super-Resolution is enabled but not available: ${srStatus.statusMessage}"
                     )
                 }
+                val preflightErr = validateOnnxFrameLimit(outDurationMs, srcFps)
+                if (preflightErr != null) {
+                    throw IllegalStateException(preflightErr)
+                }
             }
 
-            val srcDurationMs = (sourceMeta?.durationMs ?: 0L).coerceAtLeast(200L)
-            val srcFps = sourceMeta?.averageFps ?: 30.0
+            val wantsInterp = config.enableFrameInterpolation && config.interpolationTargetFps > srcFps + 2.0
+            val needsEditPrepass = (config.enableOnnxSuperRes || wantsInterp) && (
+                plan.segments.size > 1 ||
+                    plan.segments.any { it.sourceStartMs > 0L || (plan.sourceDurationMs > 0L && it.sourceEndMs < plan.sourceDurationMs) || abs(it.speedFactor - 1f) > 0.01f } ||
+                    plan.requestedRotationDegrees != 0 ||
+                    plan.aspectRatio != AspectRatioPreset.ORIGINAL
+                )
+
             var workingUri = sourceUri
+            var planAudioSourceUri = sourceUri
+            var workingDurationMs = if (needsEditPrepass) outDurationMs else (sourceMeta?.durationMs ?: outDurationMs).coerceAtLeast(200L)
             var usedOnnxSr = false
             var usedMotionInterp = false
             var interpReport: InterpolationReport? = null
 
-            // Step A: Optional Genuine ONNX Runtime Tiled Super-Resolution (streaming 1 frame at a time)
+            // Step 0: If running ONNX SR or frame interpolation on a trimmed/cut/reordered/speed-changed/rotated timeline,
+            // pre-render a CLEAN, UNGRADED, UNTEXTED intermediate MP4 so Steps A/B obey the exact edit plan with zero double grading!
+            if (needsEditPrepass) {
+                onProgress("Applying timeline edits before enhancement (ungraded pass)...", 0.03f)
+                val cleanEditPlan = editPlan.copy(
+                    colorGrade = ColorGradeParams(),
+                    exposureOffset = 0f,
+                    contrastFactor = 1f,
+                    saturationFactor = 1f,
+                    warmthOffset = 0f,
+                    sharpenAmount = 0f,
+                    textLayers = emptyList(),
+                    textOverlay = "",
+                    audioConfig = editPlan.audioConfig.copy(
+                        silentExport = plan.audioPolicy == AudioPolicy.SILENT || plan.audioPolicy == AudioPolicy.MUSIC_ONLY,
+                        preserveOriginalAudio = plan.audioPolicy == AudioPolicy.ORIGINAL_ONLY || plan.audioPolicy == AudioPolicy.ORIGINAL_PLUS_MUSIC,
+                        musicUriString = null,
+                        fadeInMs = 0L,
+                        fadeOutMs = 0L,
+                        peakNormalize = false,
+                        highPassNoiseFilter = false,
+                        originalVolume = 1f
+                    ),
+                    exportSettings = editPlan.exportSettings.copy(
+                        autoInspectAfterExport = false
+                    )
+                )
+                val preRes = VideoEditingEngine(context).exportWithMedia3(
+                    sourceUri = sourceUri,
+                    projectName = "${safeName}_prepass",
+                    sourceMeta = sourceMeta,
+                    sourceAudio = sourceAudio,
+                    editPlan = cleanEditPlan,
+                    onProgress = { msg, frac -> onProgress("Pre-pass: $msg", (frac ?: 0f) * 0.12f) }
+                ).getOrThrow()
+                val preFile = File(preRes.filePath)
+                tempFiles.add(preFile)
+                workingUri = Uri.fromFile(preFile)
+                planAudioSourceUri = workingUri
+                workingDurationMs = preRes.durationMs.coerceAtLeast(200L)
+            }
+
+            // Step A: Optional Genuine ONNX Runtime Tiled Super-Resolution (streaming 1 frame at a time; NO silent 900-frame truncation)
             if (config.enableOnnxSuperRes) {
-                onProgress("Running ONNX tiled super-resolution...", 0.05f)
+                onProgress("Running ONNX tiled super-resolution...", 0.12f)
                 val srTmp = File(exportDir, "tmp_sr_${System.currentTimeMillis()}.mp4")
                 tempFiles.add(srTmp)
                 streamOnnxSuperResToMp4(
                     srcUri = workingUri,
                     outFile = srTmp,
                     sourceFps = srcFps,
-                    durationMs = srcDurationMs,
+                    durationMs = workingDurationMs,
                     tileSize = config.performanceMode.tileSizePx,
                     useNnapi = profile.nnapiAvailable,
-                    onProgress = { msg, frac -> onProgress(msg, frac * 0.40f) }
+                    onProgress = { msg, frac -> onProgress(msg, 0.12f + frac * 0.33f) }
                 )
                 workingUri = Uri.fromFile(srTmp)
                 usedOnnxSr = true
             }
 
-            // Step B: Optional Genuine Motion-Aware Frame Interpolation (creates real intermediate frames)
-            if (config.enableFrameInterpolation && config.interpolationTargetFps > srcFps + 2.0) {
+            // Step B: Optional Genuine Motion-Aware Frame Interpolation (exact target PTS grid, scene-cut safe)
+            if (wantsInterp) {
                 val interpTmp = File(exportDir, "tmp_interp_${System.currentTimeMillis()}.mp4")
                 tempFiles.add(interpTmp)
                 val res = MotionAwareFrameInterpolator.interpolateVideoToMp4(
@@ -169,23 +246,29 @@ class VideoEnhancementEngine(
                     sourceUri = workingUri,
                     sourceFps = srcFps,
                     targetFps = config.interpolationTargetFps,
-                    durationMs = srcDurationMs,
+                    durationMs = workingDurationMs,
                     outFile = interpTmp,
                     performanceMode = config.performanceMode,
                     onProgress = { msg, frac ->
-                        val base = if (usedOnnxSr) 0.40f else 0.05f
-                        onProgress(msg, base + frac * 0.35f)
+                        val base = if (usedOnnxSr) 0.45f else 0.12f
+                        onProgress(msg, base + frac * 0.30f)
                     }
                 )
                 val report = res.getOrThrow()
                 interpReport = report
                 usedMotionInterp = true
-                // Preserve audio from original source when merging in Media3 Step C
                 workingUri = Uri.fromFile(interpTmp)
             }
 
-            // Step C: Media3 Transformer GPU Spatial/Temporal Denoise + Deblocking + Detail + Spectral Audio + Phase 3 Grade/Text
+            // Step C: Media3 Transformer GPU Spatial/Temporal Denoise + Deblocking + Detail + Spectral Audio + Single-Pass Grade/Text/Audio Policy
             val videoEffects = mutableListOf<Effect>()
+            if (!needsEditPrepass && plan.requestedRotationDegrees != 0) {
+                videoEffects.add(
+                    ScaleAndRotateTransformation.Builder()
+                        .setRotationDegrees(plan.requestedRotationDegrees.toFloat())
+                        .build()
+                )
+            }
             if (config.enableTemporalDenoise && config.temporalDenoiseStrength >= 0.02f) {
                 videoEffects.add(TemporalDenoiseGlEffect(config.temporalDenoiseStrength))
             }
@@ -196,82 +279,161 @@ class VideoEnhancementEngine(
                 videoEffects.add(SpatialDenoiseDetailGlEffect(config))
             }
 
-            val hasColor = !editPlan.colorGrade.isIdentity()
-            if (hasColor) videoEffects.add(ColorGradeGlEffect(editPlan.colorGrade))
+            // Colour grade applied EXACTLY ONCE (prepass stripped grade when it ran)
+            if (plan.hasColorGrade) videoEffects.add(ColorGradeGlEffect(plan.colorGrade))
 
-            val srcW = sourceMeta?.width ?: 1080
-            val srcH = sourceMeta?.height ?: 1920
-            val (outW, outH) = ColorAndAudioMath.computeOutputDimensions(
-                srcW, srcH, editPlan.exportSettings.copy(resolution = config.targetResolution)
-            )
-            if (config.targetResolution.shortSidePx > 0 || editPlan.exportSettings.aspectRatio != com.example.domain.AspectRatioPreset.ORIGINAL) {
+            val outW = plan.outputWidth
+            val outH = plan.outputHeight
+            if (config.targetResolution.shortSidePx > 0 || plan.aspectRatio != AspectRatioPreset.ORIGINAL) {
                 videoEffects.add(Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP))
             }
 
-            val activeText = editPlan.textLayers.filter { it.text.isNotBlank() }
+            val activeText = plan.textLayers.map { it.layer }
             if (activeText.isNotEmpty()) {
                 videoEffects.add(OverlayEffect(listOf<androidx.media3.effect.TextureOverlay>(TextLayerBitmapOverlay(activeText, outW, outH))))
             }
 
-            val audioCfg = editPlan.audioConfig.copy(silentExport = editPlan.audioConfig.silentExport || editPlan.muteAudio)
-            val audioProcessors = mutableListOf<AudioProcessor>()
+            val includeOrigAudio = plan.audioPolicy == AudioPolicy.ORIGINAL_ONLY ||
+                plan.audioPolicy == AudioPolicy.ORIGINAL_PLUS_MUSIC
+            val hasMusic = plan.audioPolicy == AudioPolicy.MUSIC_ONLY ||
+                plan.audioPolicy == AudioPolicy.ORIGINAL_PLUS_MUSIC
+            val normGain = if (includeOrigAudio && plan.peakNormalize) {
+                ColorAndAudioMath.computePeakNormalizationGain(sourceAudio?.peakDbfs)
+            } else 1f
+            val origAudioCfg = editPlan.audioConfig.copy(
+                silentExport = !includeOrigAudio,
+                originalVolume = (plan.originalVolume * plan.mixHeadroomGain).coerceIn(0f, 2.5f),
+                fadeInMs = plan.fadeInMs,
+                fadeOutMs = plan.fadeOutMs,
+                peakNormalize = plan.peakNormalize,
+                preventClipping = plan.preventClipping,
+                highPassNoiseFilter = plan.highPassNoiseFilter
+            )
             var usedSpectralAudio = false
-            if (!audioCfg.silentExport) {
-                if (config.enableSpectralAudioDenoise && config.audioDenoiseStrength >= 0.02f) {
-                    audioProcessors.add(RuhiSpectralDenoiseAudioProcessor(config.audioDenoiseStrength))
-                    usedSpectralAudio = true
-                }
-                if (audioCfg.requiresAudioProcessing()) {
-                    val normGain = if (audioCfg.peakNormalize) ColorAndAudioMath.computePeakNormalizationGain(sourceAudio?.peakDbfs) else 1f
-                    audioProcessors.add(RuhiAudioProcessor(audioCfg, srcDurationMs, normGain))
-                }
-            }
-
             val sequences = mutableListOf<EditedMediaItemSequence>()
+
             if (usedMotionInterp || usedOnnxSr) {
-                // Intermediate MP4s are video-only; re-attach original source audio track cleanly in sync
+                // Intermediate MP4s are video-only; re-attach resolved audio stream(s) strictly per audioPolicy
                 val videoOnlyItem = EditedMediaItem.Builder(MediaItem.fromUri(workingUri))
                     .setRemoveAudio(true)
                     .setEffects(Effects(emptyList(), videoEffects))
                     .build()
                 sequences.add(EditedMediaItemSequence.withVideoFrom(listOf(videoOnlyItem)))
-                if (!audioCfg.silentExport && (sourceMeta?.hasAudio == true)) {
-                    val origAudioItem = EditedMediaItem.Builder(MediaItem.fromUri(sourceUri))
+                if (includeOrigAudio) {
+                    val procs = mutableListOf<AudioProcessor>()
+                    if (config.enableSpectralAudioDenoise && config.audioDenoiseStrength >= 0.02f) {
+                        procs.add(RuhiSpectralDenoiseAudioProcessor(config.audioDenoiseStrength))
+                        usedSpectralAudio = true
+                    }
+                    if (origAudioCfg.requiresAudioProcessing() || abs(plan.audioGainDb) > 0.05f || plan.mixHeadroomGain < 0.99f) {
+                        procs.add(RuhiAudioProcessor(origAudioCfg, workingDurationMs, normGain, 0L))
+                    }
+                    val origAudioItem = EditedMediaItem.Builder(MediaItem.fromUri(planAudioSourceUri))
                         .setRemoveVideo(true)
-                        .setEffects(Effects(audioProcessors, emptyList()))
+                        .setEffects(Effects(procs, emptyList()))
                         .build()
                     sequences.add(EditedMediaItemSequence.withAudioFrom(listOf(origAudioItem)))
                 }
             } else {
-                val mainItem = EditedMediaItem.Builder(MediaItem.fromUri(workingUri))
-                    .setRemoveAudio(audioCfg.silentExport || !audioCfg.preserveOriginalAudio)
-                    .setEffects(Effects(audioProcessors, videoEffects))
-                    .build()
-                val seq = if (audioCfg.silentExport || !audioCfg.preserveOriginalAudio) {
-                    EditedMediaItemSequence.withVideoFrom(listOf(mainItem))
-                } else {
-                    EditedMediaItemSequence.withAudioAndVideoFrom(listOf(mainItem))
+                // Direct segment-aware Media3 render (no prepass needed!)
+                val videoItems = plan.segments.map { seg ->
+                    val clip = MediaItem.ClippingConfiguration.Builder()
+                        .setStartPositionMs(seg.sourceStartMs)
+                        .setEndPositionMs(seg.sourceEndMs.coerceAtLeast(seg.sourceStartMs + 50L))
+                        .build()
+                    val mediaItem = MediaItem.Builder().setUri(workingUri).setClippingConfiguration(clip).build()
+                    val speedChanged = abs(seg.speedFactor - 1f) > 0.01f
+                    val segVfx = mutableListOf<Effect>().apply {
+                        addAll(videoEffects)
+                        if (speedChanged) {
+                            @Suppress("DEPRECATION")
+                            add(SpeedChangeEffect(seg.speedFactor.coerceIn(0.5f, 2.0f)))
+                        }
+                    }
+                    val segAfx = mutableListOf<AudioProcessor>()
+                    if (includeOrigAudio) {
+                        if (speedChanged) {
+                            segAfx.add(SonicAudioProcessor().apply {
+                                setSpeed(seg.speedFactor.coerceIn(0.5f, 2.0f))
+                                setPitch(1.0f)
+                            })
+                        }
+                        if (config.enableSpectralAudioDenoise && config.audioDenoiseStrength >= 0.02f) {
+                            segAfx.add(RuhiSpectralDenoiseAudioProcessor(config.audioDenoiseStrength))
+                            usedSpectralAudio = true
+                        }
+                        if (origAudioCfg.requiresAudioProcessing() || abs(plan.audioGainDb) > 0.05f || plan.mixHeadroomGain < 0.99f) {
+                            segAfx.add(RuhiAudioProcessor(origAudioCfg, outDurationMs, normGain, seg.outStartMs))
+                        }
+                    }
+                    EditedMediaItem.Builder(mediaItem)
+                        .setRemoveAudio(!includeOrigAudio)
+                        .setEffects(Effects(segAfx, segVfx))
+                        .build()
                 }
-                sequences.add(seq)
+                sequences.add(
+                    if (includeOrigAudio) EditedMediaItemSequence.withAudioAndVideoFrom(videoItems)
+                    else EditedMediaItemSequence.withVideoFrom(videoItems)
+                )
+            }
+
+            // Re-attach background music strictly per audioPolicy (honors MUSIC_ONLY and ORIGINAL_PLUS_MUSIC!)
+            if (hasMusic && !plan.musicUriString.isNullOrBlank()) {
+                val musicItem = MediaItem.Builder()
+                    .setUri(Uri.parse(plan.musicUriString))
+                    .setClippingConfiguration(
+                        MediaItem.ClippingConfiguration.Builder()
+                            .setStartPositionMs(plan.musicSourceStartMs)
+                            .setEndPositionMs(plan.musicSourceEndMs.coerceAtLeast(plan.musicSourceStartMs + 200L))
+                            .build()
+                    )
+                    .build()
+                val musicDspCfg = editPlan.audioConfig.copy(
+                    silentExport = false,
+                    originalVolume = (plan.musicVolume * plan.mixHeadroomGain).coerceIn(0f, 2.5f),
+                    fadeInMs = plan.fadeInMs,
+                    fadeOutMs = plan.fadeOutMs,
+                    peakNormalize = false,
+                    preventClipping = plan.preventClipping,
+                    highPassNoiseFilter = false
+                )
+                val musicEdited = EditedMediaItem.Builder(musicItem)
+                    .setRemoveVideo(true)
+                    .setEffects(Effects(listOf(RuhiAudioProcessor(musicDspCfg, outDurationMs, 1f, 0L)), emptyList()))
+                    .build()
+                sequences.add(EditedMediaItemSequence.withAudioFrom(listOf(musicEdited)))
             }
 
             val composition = Composition.Builder(sequences).build()
-            val encFactory = DefaultEncoderFactory.Builder(context).setEnableFallback(true).build()
+            val targetMime = if (plan.requestedCodec == VideoCodecOption.H265_HEVC) {
+                MimeTypes.VIDEO_H265
+            } else {
+                MimeTypes.VIDEO_H264
+            }
+            val encSettingsBuilder = VideoEncoderSettings.Builder()
+            if (plan.requestedBitrateMbps > 0f) {
+                encSettingsBuilder.setBitrate((plan.requestedBitrateMbps * 1_000_000f).toInt().coerceAtLeast(1_000_000))
+            }
+            val encFactory = DefaultEncoderFactory.Builder(context)
+                .setRequestedVideoEncoderSettings(encSettingsBuilder.build())
+                .setEnableFallback(true)
+                .build()
             val baseProg = when {
                 usedOnnxSr && usedMotionInterp -> 0.75f
                 usedOnnxSr || usedMotionInterp -> 0.45f
+                needsEditPrepass -> 0.15f
                 else -> 0.05f
             }
 
-            withContext(Dispatchers.Main) {
-                suspendCancellableCoroutine<Unit> { cont ->
+            val m3Result: M3ExportResult = withContext(Dispatchers.Main) {
+                suspendCancellableCoroutine<M3ExportResult> { cont ->
                     val transformer = Transformer.Builder(context)
-                        .setVideoMimeType(MimeTypes.VIDEO_H264)
+                        .setVideoMimeType(targetMime)
                         .setAudioMimeType(MimeTypes.AUDIO_AAC)
                         .setEncoderFactory(encFactory)
                         .addListener(object : Transformer.Listener {
                             override fun onCompleted(composition: Composition, exportResult: M3ExportResult) {
-                                if (cont.isActive) cont.resume(Unit)
+                                if (cont.isActive) cont.resume(exportResult)
                             }
 
                             override fun onError(composition: Composition, exportResult: M3ExportResult, exportException: ExportException) {
@@ -307,34 +469,31 @@ class VideoEnhancementEngine(
             val (thermalAfter, throttledAfter) = DeviceCapabilityProfiler.readThermalStatus(context)
             if (throttledAfter) thermalWarnings.add("Thermal state reached '$thermalAfter' during export.")
 
-            // Step D: Automatic verification reopening the ACTUAL enhanced MP4 via Phase 2 inspector
-            onProgress("Verifying enhanced MP4 with Phase 2 inspector...", 0.96f)
+            // Step D: Shared post-export track + frame + PCM verification
+            onProgress("Verifying enhanced MP4 with shared verifier...", 0.96f)
             var threeWay: ThreeWayComparison? = null
             var verifiedMeta: VideoTechnicalMetadata? = null
+            val fallbackNote = if (m3Result.videoEncoderName != null) {
+                "Encoder used: ${m3Result.videoEncoderName}"
+            } else null
+
             if (config.autoVerifyAfterEnhancement && sourceMeta != null) {
-                val enhUri = Uri.fromFile(finalOutFile)
-                val rawMeta = inspector.extractMetadata(enhUri, finalOutFile.name, finalOutFile.length())
-                val enhExtract = inspector.decodeAndInspectFramesSequentially(
-                    uri = enhUri,
-                    metadata = rawMeta,
-                    projectId = "enh_${finalOutFile.nameWithoutExtension}",
-                    samplingOption = SamplingOption.FPS_2,
-                    inspectAllFrames = false,
+                val verification = ExportVerificationEngine.verifyExportedFile(
+                    exportedFilePath = finalOutFile.absolutePath,
+                    plan = plan,
+                    originalMeta = sourceMeta,
+                    originalTemporal = sourceTemporal,
+                    originalAudio = sourceAudio,
+                    scoreTarget = scoreTarget,
+                    inspector = inspector,
+                    codecFallbackDisclosed = fallbackNote,
                     maxSavedThumbnails = 4
                 )
-                val enhMeta = enhExtract.updatedMetadata
-                val enhAudio = inspector.analyzeAudio(enhUri, enhMeta.durationMs, enhMeta.hasAudio)
-                verifiedMeta = enhMeta
-                threeWay = buildThreeWayComparison(
-                    originalMeta = sourceMeta,
+                verifiedMeta = verification.exportedMeta
+                threeWay = ExportVerificationEngine.toThreeWayComparison(
+                    verification = verification,
                     editedMeta = editedMeta,
-                    enhancedMeta = enhMeta,
-                    originalTemporal = sourceTemporal,
                     editedTemporal = editedTemporal,
-                    enhancedTemporal = enhExtract.temporalSummary,
-                    originalAudio = sourceAudio,
-                    enhancedAudio = enhAudio,
-                    scoreTarget = scoreTarget,
                     usedOnnxSr = usedOnnxSr,
                     usedMotionInterp = usedMotionInterp
                 )
@@ -351,16 +510,19 @@ class VideoEnhancementEngine(
                 if (config.enableDeblocking) add("Deblock")
                 if (config.enableDetailEnhancement) add("Detail")
                 if (usedSpectralAudio) add("FFT Audio Denoise")
+                if (plan.hasColorGrade) add("Grade (1×)")
+                if (hasMusic) add("Music Mix")
             }.ifEmpty { listOf("Passthrough") }.joinToString(" • ")
 
             val note = buildString {
-                append("Enhanced MP4 verified ($summaryParts). ")
+                append("Enhanced MP4 verified ($summaryParts). Audio: ${plan.audioPolicy.label}. Codec requested: ${plan.requestedCodec.label}. ")
                 if (!usedOnnxSr && config.targetResolution.shortSidePx > 0) {
                     append("Resolution scaling used conventional GPU Presentation + detail shader (NOT neural AI super-resolution). ")
                 }
                 if (interpReport != null) {
                     append(interpReport.artifactNote)
                 }
+                if (plan.warnings.isNotEmpty()) append(" Warnings: ${plan.warnings.joinToString(" ")}")
             }
 
             succeeded = true
@@ -369,11 +531,11 @@ class VideoEnhancementEngine(
                     filePath = finalOutFile.absolutePath,
                     fileName = finalOutFile.name,
                     fileSizeBytes = finalOutFile.length(),
-                    durationMs = verifiedMeta?.durationMs ?: srcDurationMs,
+                    durationMs = verifiedMeta?.durationMs ?: outDurationMs,
                     width = verifiedMeta?.effectiveWidth ?: outW,
                     height = verifiedMeta?.effectiveHeight ?: outH,
                     measuredFps = verifiedMeta?.averageFps,
-                    hasAudio = verifiedMeta?.hasAudio ?: (sourceMeta?.hasAudio ?: false),
+                    hasAudio = verifiedMeta?.hasAudio ?: (plan.audioPolicy != AudioPolicy.SILENT),
                     methodSummary = summaryParts,
                     usedOnnxSuperRes = usedOnnxSr,
                     usedMotionInterpolation = usedMotionInterp,
@@ -406,6 +568,10 @@ class VideoEnhancementEngine(
         useNnapi: Boolean,
         onProgress: (String, Float) -> Unit
     ) {
+        val preflightErr = validateOnnxFrameLimit(durationMs, sourceFps)
+        if (preflightErr != null) {
+            throw IllegalStateException(preflightErr)
+        }
         val retriever = MediaMetadataRetriever()
         var encoder: MediaCodec? = null
         var inputSurface: Surface? = null
@@ -413,7 +579,7 @@ class VideoEnhancementEngine(
         var muxerStarted = false
         try {
             retriever.setDataSource(context, srcUri)
-            val totalFrames = ((durationMs / 1000.0) * sourceFps).roundToInt().coerceIn(1, 900)
+            val totalFrames = ((durationMs / 1000.0) * sourceFps).roundToInt().coerceAtLeast(1)
             val stepUs = (1_000_000.0 / sourceFps.coerceIn(5.0, 120.0)).toLong().coerceAtLeast(1L)
             val bufInfo = MediaCodec.BufferInfo()
             var trackIdx = -1
@@ -505,6 +671,26 @@ class VideoEnhancementEngine(
     }
 
     companion object {
+        const val MAX_ONNX_SR_FRAMES = 900
+
+        /**
+         * Explicit preflight refusal guard for ONNX Super-Resolution frame count.
+         * Never silently truncates a longer clip at 900 frames!
+         */
+        fun validateOnnxFrameLimit(
+            durationMs: Long,
+            sourceFps: Double,
+            maxFrames: Int = MAX_ONNX_SR_FRAMES
+        ): String? {
+            val safeFps = sourceFps.coerceIn(1.0, 120.0)
+            val estimatedFrames = ((durationMs.coerceAtLeast(0L) / 1000.0) * safeFps).roundToInt()
+            return if (estimatedFrames > maxFrames) {
+                "ONNX Super-Resolution refused before processing: clip has ~$estimatedFrames frames at ${"%.1f".format(safeFps)} FPS, exceeding the $maxFrames-frame on-device safety limit. Trim the clip shorter or disable ONNX Super-Resolution (no silent truncation)."
+            } else {
+                null
+            }
+        }
+
         /**
          * Builds an honest measured 3-way comparison (Original vs Edited vs Enhanced).
          * Never fabricates subjective AI scores or unverified identity/lip-sync percentages.
@@ -522,62 +708,57 @@ class VideoEnhancementEngine(
             usedOnnxSr: Boolean,
             usedMotionInterp: Boolean
         ): ThreeWayComparison {
-            val improvements = mutableListOf<String>()
-            val defects = mutableListOf<String>()
-            val unverified = mutableListOf<String>()
-
-            if (originalTemporal != null && enhancedTemporal != null) {
-                if (enhancedTemporal.avgNoiseEstimate < originalTemporal.avgNoiseEstimate - 0.15f) {
-                    improvements.add("Noise estimate reduced (${"%.2f".format(originalTemporal.avgNoiseEstimate)} → ${"%.2f".format(enhancedTemporal.avgNoiseEstimate)})")
-                }
-                if (enhancedTemporal.avgBlockiness < originalTemporal.avgBlockiness - 0.04f) {
-                    improvements.add("8×8 macroblock blockiness reduced (${"%.2f".format(originalTemporal.avgBlockiness)} → ${"%.2f".format(enhancedTemporal.avgBlockiness)})")
-                }
-                if (enhancedTemporal.avgSharpness > originalTemporal.avgSharpness + 0.8f) {
-                    improvements.add("Edge sharpness increased (${"%.1f".format(originalTemporal.avgSharpness)} → ${"%.1f".format(enhancedTemporal.avgSharpness)})")
-                }
-                if (enhancedTemporal.flickerEventCount < originalTemporal.flickerEventCount) {
-                    improvements.add("Flicker events reduced (${originalTemporal.flickerEventCount} → ${enhancedTemporal.flickerEventCount})")
-                }
-                if (enhancedTemporal.flickerEventCount > 0) {
-                    defects.add("${enhancedTemporal.flickerEventCount} flicker spike(s) remain in enhanced export.")
-                }
-            }
-
-            if (enhancedMeta.measuredBlackFrames > 0) defects.add("${enhancedMeta.measuredBlackFrames} black frame(s) detected.")
-            if ((enhancedTemporal?.frozenSegmentsCount ?: 0) > 0) defects.add("${enhancedTemporal?.frozenSegmentsCount} frozen segment(s) remain.")
-
-            val syncStatus = when {
-                !enhancedMeta.hasAudio -> "Silent export (no audio track)"
-                enhancedAudio != null && abs(enhancedAudio.durationMs - enhancedMeta.durationMs) <= 250L -> {
-                    "Aligned (Δ ${abs(enhancedAudio.durationMs - enhancedMeta.durationMs)}ms)"
-                }
-                enhancedAudio != null -> {
-                    defects.add("Audio/video duration delta ${abs(enhancedAudio.durationMs - enhancedMeta.durationMs)}ms")
-                    "Drift (Δ ${abs(enhancedAudio.durationMs - enhancedMeta.durationMs)}ms)"
-                }
-                else -> "Audio metadata checked"
-            }
-
-            if (!usedOnnxSr) unverified.add("Neural ONNX Super-Resolution was not used (no validated .onnx SR model enabled).")
-            if (!usedMotionInterp) unverified.add("Frame interpolation was not run; output keeps source/conventional cadence.")
-            unverified.add("Face-embedding identity cosine similarity % requires an installed MobileFaceNet/ArcFace .onnx model.")
-            unverified.add("Subjective target ${"%.1f".format(scoreTarget)}/10 requires user-triggered Phase 2 Gemini re-analysis on the enhanced MP4.")
-
-            return ThreeWayComparison(
+            val timing = com.example.media.TrackTimingMeasurement(
+                videoTrackFound = enhancedMeta.durationMs > 0L,
+                videoTrackCount = if (enhancedMeta.durationMs > 0L) 1 else 0,
+                videoFirstPtsUs = null,
+                videoLastEndPtsUs = null,
+                videoSampleCount = 0,
+                videoCodec = enhancedMeta.videoCodec,
+                videoWidth = enhancedMeta.effectiveWidth,
+                videoHeight = enhancedMeta.effectiveHeight,
+                videoRotationDegrees = enhancedMeta.rotationDegrees,
+                videoFormatFps = enhancedMeta.averageFps,
+                audioTrackFound = enhancedMeta.hasAudio,
+                audioTrackCount = if (enhancedMeta.hasAudio) 1 else 0,
+                audioFirstPtsUs = null,
+                audioLastEndPtsUs = null,
+                audioSampleCount = 0,
+                audioCodec = enhancedMeta.audioCodec,
+                firstFrameMeanLuma = null,
+                lastFrameMeanLuma = null,
+                firstFrameCheckNote = "Not probed in legacy summary comparison",
+                lastFrameCheckNote = "Not probed in legacy summary comparison"
+            )
+            val eval = ExportVerificationEngine.evaluateExportVerification(
+                plan = null,
+                timing = timing,
+                exportedMeta = enhancedMeta,
+                exportedTemporal = enhancedTemporal,
+                exportedAudio = enhancedAudio,
+                scoreTarget = scoreTarget
+            )
+            val verification = com.example.domain.ExportInspectionComparison(
+                exportedFilePath = enhancedMeta.uriString,
+                integrityVerified = eval.integrityVerified,
                 originalMeta = originalMeta,
-                editedMeta = editedMeta,
-                enhancedMeta = enhancedMeta,
+                exportedMeta = enhancedMeta,
                 originalTemporal = originalTemporal,
-                editedTemporal = editedTemporal,
-                enhancedTemporal = enhancedTemporal,
+                exportedTemporal = enhancedTemporal,
                 originalAudio = originalAudio,
-                enhancedAudio = enhancedAudio,
-                targetScore = scoreTarget,
-                audioSyncStatus = syncStatus,
-                measuredImprovements = improvements,
-                remainingDefects = defects,
-                unverifiedMeasurements = unverified
+                exportedAudio = enhancedAudio,
+                scoreTarget = scoreTarget,
+                audioSyncStatus = eval.audioSyncStatus,
+                checksPassed = eval.checksPassed,
+                remainingDefects = eval.remainingDefects,
+                unsupportedMeasurements = eval.unverifiedMeasurements
+            )
+            return ExportVerificationEngine.toThreeWayComparison(
+                verification = verification,
+                editedMeta = editedMeta,
+                editedTemporal = editedTemporal,
+                usedOnnxSr = usedOnnxSr,
+                usedMotionInterp = usedMotionInterp
             )
         }
     }

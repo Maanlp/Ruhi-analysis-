@@ -38,10 +38,13 @@ import com.example.domain.InstalledModelStatus
 import com.example.domain.LocalTemporalSummary
 import com.example.domain.ModelSlotId
 import com.example.domain.ProcessingPreset
+import com.example.domain.ReferenceCandidate
 import com.example.domain.ReferenceCategory
+import com.example.domain.ReferenceSelectionPlanner
 import com.example.domain.ReportLanguage
 import com.example.domain.SamplingOption
 import com.example.domain.StudioDestination
+import com.example.domain.TemporalFrameSample
 import com.example.domain.TimelineSegmentEdit
 import com.example.domain.VideoTechnicalMetadata
 import com.example.domain.WeightedScoringEngine
@@ -49,6 +52,8 @@ import com.example.enhancement.DeviceCapabilityProfiler
 import com.example.enhancement.OnnxModelRegistry
 import com.example.enhancement.VideoEnhancementEngine
 import com.example.media.ColorAndAudioMath
+import com.example.media.CutBoundaryPair
+import com.example.media.FrameSelectionPlanner
 import com.example.media.VideoEditingEngine
 import com.example.media.VideoInspectionEngine
 import kotlinx.coroutines.CancellationException
@@ -97,6 +102,7 @@ data class StudioUiState(
     val pipeline: PipelineProgress = PipelineProgress(),
     val currentMetadata: VideoTechnicalMetadata? = null,
     val extractedFrames: List<ExtractedFrame> = emptyList(),
+    val temporalSamples: List<TemporalFrameSample> = emptyList(),
     val temporalSummary: LocalTemporalSummary? = null,
     val defectMarkers: List<FrameDefectMarker> = emptyList(),
     val audioAnalysis: AudioAnalysisResult? = null,
@@ -107,6 +113,7 @@ data class StudioUiState(
     val compareFrameIndex: Int? = null,
     val seekRequestMs: Long? = null,
     val editPlan: EditPlan = EditPlan(),
+    val canUndoEditPlan: Boolean = false,
     val isExporting: Boolean = false,
     val isVerifyingExport: Boolean = false,
     val exportProgressText: String = "",
@@ -163,6 +170,24 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var activeAnalysisJob: Job? = null
     private var exportJob: Job? = null
     private var enhanceJob: Job? = null
+    @Volatile
+    private var sessionGeneration: Long = 0L
+    private val editPlanUndoStack = ArrayDeque<EditPlan>()
+    private val maxUndoDepth = 20
+
+    private fun nextSession(): Long {
+        activeAnalysisJob?.cancel(); activeAnalysisJob = null
+        exportJob?.cancel(); exportJob = null
+        enhanceJob?.cancel(); enhanceJob = null
+        sessionGeneration += 1L
+        return sessionGeneration
+    }
+
+    private fun pushUndoSnapshot(snapshot: EditPlan) {
+        if (editPlanUndoStack.lastOrNull() == snapshot) return
+        editPlanUndoStack.addLast(snapshot)
+        while (editPlanUndoStack.size > maxUndoDepth) editPlanUndoStack.removeFirst()
+    }
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -223,8 +248,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun setAffiliateMode(enabled: Boolean) = _uiState.update { it.copy(affiliateMode = enabled) }
 
     fun onVideoSelected(uri: Uri) {
+        val token = nextSession()
+        editPlanUndoStack.clear()
         viewModelScope.launch {
-            _uiState.update { it.copy(validationError = null, errorMessage = null, infoMessage = "Validating selected video...") }
+            _uiState.update {
+                it.copy(
+                    validationError = null,
+                    errorMessage = null,
+                    isExporting = false,
+                    isVerifyingExport = false,
+                    isEnhancing = false,
+                    exportProgressText = "",
+                    exportProgressFraction = null,
+                    enhanceProgressText = "",
+                    enhanceProgressFraction = null,
+                    infoMessage = "Validating selected video..."
+                )
+            }
             runCatching {
                 appContext.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
@@ -235,6 +275,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             } catch (e: SecurityException) {
                 Result.failure(SecurityException("Permission denied for selected video. Pick it again using the photo picker.", e))
             }
+            if (token != sessionGeneration) return@launch
             result.onSuccess { (name, size) ->
                 val meta = try {
                     inspector.extractMetadata(uri, name, size)
@@ -244,6 +285,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     Log.w(TAG, "Metadata extraction failed for $name", e)
                     null
                 }
+                if (token != sessionGeneration) return@launch
                 _uiState.update {
                     it.copy(
                         activeProjectId = null,
@@ -252,12 +294,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         selectedVideoSize = size,
                         currentMetadata = meta,
                         extractedFrames = emptyList(),
+                        temporalSamples = emptyList(),
                         temporalSummary = null,
                         defectMarkers = emptyList(),
                         audioAnalysis = null,
                         activeReport = null,
+                        selectedFrameIndex = 0,
+                        compareFrameIndex = null,
+                        seekRequestMs = null,
                         latestExport = null,
                         latestComparison = null,
+                        latestEnhancement = null,
+                        promptStudioOutput = "",
+                        verifiedInsights = InstagramInsightInput(),
                         pipeline = PipelineProgress(),
                         editPlan = EditPlan(
                             trimStartMs = 0L,
@@ -266,10 +315,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 listOf(TimelineSegmentEdit(startMs = 0L, endMs = meta!!.durationMs, label = "Main Clip"))
                             } else emptyList()
                         ),
+                        canUndoEditPlan = false,
                         infoMessage = if (meta != null) "Loaded $name (${meta.effectiveWidth}×${meta.effectiveHeight}, ${meta.orientationLabel})" else "Video validated: $name"
                     )
                 }
             }.onFailure { err ->
+                if (token != sessionGeneration) return@launch
                 _uiState.update {
                     it.copy(
                         validationError = err.localizedMessage ?: "Unsupported or unreadable video file.",
@@ -281,9 +332,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun clearSelectedVideo() {
-        cancelAnalysis()
-        cancelExport()
-        cancelEnhancement()
+        nextSession()
+        editPlanUndoStack.clear()
         _uiState.update {
             it.copy(
                 activeProjectId = null,
@@ -292,15 +342,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 selectedVideoSize = 0L,
                 currentMetadata = null,
                 extractedFrames = emptyList(),
+                temporalSamples = emptyList(),
                 temporalSummary = null,
                 defectMarkers = emptyList(),
                 audioAnalysis = null,
                 activeReport = null,
+                selectedFrameIndex = 0,
+                compareFrameIndex = null,
+                seekRequestMs = null,
                 latestExport = null,
                 latestComparison = null,
                 latestEnhancement = null,
+                promptStudioOutput = "",
+                verifiedInsights = InstagramInsightInput(),
+                isExporting = false,
+                isVerifyingExport = false,
+                isEnhancing = false,
                 pipeline = PipelineProgress(),
-                editPlan = EditPlan()
+                editPlan = EditPlan(),
+                canUndoEditPlan = false
             )
         }
     }
@@ -312,6 +372,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val uri = Uri.parse(uriStr)
+        val token = sessionGeneration
         val projectId = UUID.randomUUID().toString()
         val currentSettings = settings.value
         _uiState.update { it.copy(activeProjectId = projectId) }
@@ -320,6 +381,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         activeAnalysisJob = viewModelScope.launch {
             val completed = mutableSetOf<AnalysisStage>()
             fun setStage(stage: AnalysisStage, detail: String = "") {
+                if (token != sessionGeneration) return
                 _uiState.update {
                     it.copy(
                         errorMessage = null,
@@ -400,72 +462,43 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         currentMetadata = metaWithCv,
                         extractedFrames = extraction.frames,
+                        temporalSamples = extraction.temporalSamples,
                         temporalSummary = tempSum,
                         defectMarkers = extraction.defectMarkers,
                         selectedFrameIndex = 0
                     )
                 }
 
-                // Stage 8 early: Real PCM Audio Analysis
+                // Stage 5: Real PCM Audio Analysis
                 setStage(AnalysisStage.AUDIO, "Decoding PCM audio for loudness, clipping & silence...")
                 val audioResult = inspector.analyzeAudio(uri, metaWithCv.durationMs, metaWithCv.hasAudio)
                 completed.add(AnalysisStage.AUDIO)
                 _uiState.update { it.copy(audioAnalysis = audioResult) }
 
-                // Select balanced/anomaly-weighted subset of frames for Gemini multimodal submission
-                val geminiCap = minOf(st.analysisMode.maxGeminiFrames, st.processingPreset.maxFrameCap, extraction.frames.size)
-                val selectedForGemini = selectFramesForGemini(extraction.frames, geminiCap)
-                val geminiBitmaps = withContext(Dispatchers.IO) {
-                    selectedForGemini.mapNotNull { frame ->
-                        inspector.loadBitmapForGemini(frame.filePath, maxSide = 512)?.let { frame to it }
-                    }
-                }
-                val submittedIds = geminiBitmaps.map { it.first.index }.toSet()
-                val updatedFrames = extraction.frames.map { it.copy(submittedToGemini = it.index in submittedIds) }
-                _uiState.update { it.copy(extractedFrames = updatedFrames) }
-
-                // Load authorized reference images
                 setStage(AnalysisStage.REFERENCES, "Preparing authorized character references...")
-                val refs = withContext(Dispatchers.IO) {
-                    repository.getReferencesForMode(st.ruhiNoirMode).filter { it.authorized }.take(4)
-                }
-                val refBitmaps = withContext(Dispatchers.IO) {
-                    refs.mapNotNull { ref ->
-                        inspector.loadBitmapForGemini(ref.localPath, maxSide = 512)?.let { ref.label to it }
-                    }
-                }
                 completed.add(AnalysisStage.REFERENCES)
 
-                // Stages 5..12: Audio & References already done; verify Firebase before Gemini multimodal call
                 ensureFirebaseReady()
-                setStage(AnalysisStage.VISUAL_QUALITY, "Running multimodal inspection (${geminiBitmaps.size} frames)...")
-                val report = try {
-                    gemini.analyzeVideo(
-                        projectId = projectId,
-                        metadata = metaWithCv,
-                        frames = updatedFrames,
-                        frameBitmaps = geminiBitmaps,
-                        referenceBitmaps = refBitmaps,
-                        audioResult = audioResult,
-                        mode = st.analysisMode,
-                        preset = st.processingPreset,
-                        language = st.reportLanguage,
-                        ruhiNoirMode = st.ruhiNoirMode,
-                        affiliateMode = st.affiliateMode,
-                        customWeights = currentSettings.customWeights,
-                        minAcceptableScore = currentSettings.minAcceptableScore,
-                        temporalSummary = tempSum,
-                        defectMarkers = extraction.defectMarkers,
-                        onStatus = { msg ->
-                            _uiState.update { cur ->
-                                cur.copy(pipeline = cur.pipeline.copy(statusDetail = msg))
-                            }
-                        }
-                    )
-                } finally {
-                    geminiBitmaps.forEach { if (!it.second.isRecycled) it.second.recycle() }
-                    refBitmaps.forEach { if (!it.second.isRecycled) it.second.recycle() }
-                }
+                val (report, syncedFrames) = prepareAndSubmitGeminiAnalysis(
+                    projectId = projectId,
+                    videoUri = uri,
+                    meta = metaWithCv,
+                    existingFrames = extraction.frames,
+                    samples = extraction.temporalSamples,
+                    audioResult = audioResult,
+                    mode = st.analysisMode,
+                    preset = st.processingPreset,
+                    language = st.reportLanguage,
+                    ruhiNoirMode = st.ruhiNoirMode,
+                    affiliateMode = st.affiliateMode,
+                    customWeights = currentSettings.customWeights,
+                    minAcceptableScore = currentSettings.minAcceptableScore,
+                    temporalSummary = tempSum,
+                    defectMarkers = extraction.defectMarkers,
+                    onStageStatus = { msg -> setStage(AnalysisStage.VISUAL_QUALITY, msg) }
+                )
+                val updatedFrames = syncedFrames
+                _uiState.update { it.copy(extractedFrames = updatedFrames) }
 
                 completed.addAll(
                     listOf(
@@ -505,12 +538,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     verdict = report.verdict.label,
                     reportJson = reportJson
                 )
+                if (token != sessionGeneration) return@launch
                 repository.saveProject(entity)
 
                 _uiState.update {
+                    val preservedPlan = mergeProposedActionsPreservingManualEdits(it.editPlan, report, metaWithCv)
                     it.copy(
                         activeReport = report,
-                        editPlan = buildAutoImprovePlan(report, metaWithCv),
+                        editPlan = preservedPlan,
                         pipeline = PipelineProgress(
                             isRunning = false,
                             currentStage = AnalysisStage.REPORT,
@@ -581,6 +616,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
+        val token = sessionGeneration
         val currentSettings = settings.value
         val localStages = setOf(
             AnalysisStage.VALIDATING,
@@ -610,52 +646,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             try {
-                setStage(AnalysisStage.REFERENCES, "Reloading authorized references & reusing local frames...")
-                val geminiCap = minOf(st.analysisMode.maxGeminiFrames, st.processingPreset.maxFrameCap, frames.size)
-                val selectedForGemini = selectFramesForGemini(frames, geminiCap)
-                val geminiBitmaps = withContext(Dispatchers.IO) {
-                    selectedForGemini.mapNotNull { frame ->
-                        inspector.loadBitmapForGemini(frame.filePath, maxSide = 512)?.let { frame to it }
-                    }
-                }
-                val refs = withContext(Dispatchers.IO) {
-                    repository.getReferencesForMode(st.ruhiNoirMode).filter { it.authorized }.take(4)
-                }
-                val refBitmaps = withContext(Dispatchers.IO) {
-                    refs.mapNotNull { ref ->
-                        inspector.loadBitmapForGemini(ref.localPath, maxSide = 512)?.let { ref.label to it }
-                    }
-                }
-
+                setStage(AnalysisStage.REFERENCES, "Reloading authorized references & cut-pair frames...")
                 ensureFirebaseReady()
-                setStage(AnalysisStage.VISUAL_QUALITY, "Retrying multimodal inspection (${geminiBitmaps.size} preserved frames)...")
-                val report = try {
-                    gemini.analyzeVideo(
-                        projectId = projectId,
-                        metadata = meta,
-                        frames = frames,
-                        frameBitmaps = geminiBitmaps,
-                        referenceBitmaps = refBitmaps,
-                        audioResult = audio,
-                        mode = st.analysisMode,
-                        preset = st.processingPreset,
-                        language = st.reportLanguage,
-                        ruhiNoirMode = st.ruhiNoirMode,
-                        affiliateMode = st.affiliateMode,
-                        customWeights = currentSettings.customWeights,
-                        minAcceptableScore = currentSettings.minAcceptableScore,
-                        temporalSummary = st.temporalSummary,
-                        defectMarkers = st.defectMarkers,
-                        onStatus = { msg ->
-                            _uiState.update { cur ->
-                                cur.copy(pipeline = cur.pipeline.copy(statusDetail = msg))
-                            }
-                        }
-                    )
-                } finally {
-                    geminiBitmaps.forEach { if (!it.second.isRecycled) it.second.recycle() }
-                    refBitmaps.forEach { if (!it.second.isRecycled) it.second.recycle() }
-                }
+                val (report, syncedFrames) = prepareAndSubmitGeminiAnalysis(
+                    projectId = projectId,
+                    videoUri = Uri.parse(uriStr),
+                    meta = meta,
+                    existingFrames = frames,
+                    samples = st.temporalSamples,
+                    audioResult = audio,
+                    mode = st.analysisMode,
+                    preset = st.processingPreset,
+                    language = st.reportLanguage,
+                    ruhiNoirMode = st.ruhiNoirMode,
+                    affiliateMode = st.affiliateMode,
+                    customWeights = currentSettings.customWeights,
+                    minAcceptableScore = currentSettings.minAcceptableScore,
+                    temporalSummary = st.temporalSummary,
+                    defectMarkers = st.defectMarkers,
+                    onStageStatus = { msg -> setStage(AnalysisStage.VISUAL_QUALITY, msg) }
+                )
 
                 completed.addAll(
                     listOf(
@@ -674,7 +684,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         id = projectId,
                         title = meta.displayName,
                         videoUri = uriStr,
-                        thumbnailPath = frames.firstOrNull()?.filePath,
+                        thumbnailPath = syncedFrames.firstOrNull()?.filePath,
                         createdAtMs = report.analyzedAtMillis,
                         updatedAtMs = report.analyzedAtMillis,
                         durationMs = meta.durationMs,
@@ -697,10 +707,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 )
 
+                if (token != sessionGeneration) return@launch
                 _uiState.update {
+                    val preservedPlan = mergeProposedActionsPreservingManualEdits(it.editPlan, report, meta)
                     it.copy(
+                        extractedFrames = syncedFrames,
                         activeReport = report,
-                        editPlan = buildAutoImprovePlan(report, meta),
+                        editPlan = preservedPlan,
                         pipeline = PipelineProgress(
                             isRunning = false,
                             currentStage = AnalysisStage.REPORT,
@@ -798,23 +811,44 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             if (g.id == gateId) g.copy(userOverridden = !g.userOverridden) else g
         }
         val (verdict, reason) = WeightedScoringEngine.resolveVerdict(
-            report.overallWeightedScore,
-            report.minAcceptableScore,
-            updatedGates
+            overallScore = report.overallWeightedScore,
+            minAcceptableScore = report.minAcceptableScore,
+            gates = updatedGates,
+            categoryScores = report.categoryScores,
+            issues = report.issues
         )
         _uiState.update {
             it.copy(
                 activeReport = report.copy(
                     criticalGates = updatedGates,
                     verdict = verdict,
-                    verdictReason = reason
+                    verdictReason = reason,
+                    scoreBasedRecommendation = verdict == com.example.domain.VerdictType.MAJOR_REEDIT &&
+                        report.issues.none { iss -> iss.severity.rank >= com.example.domain.IssueSeverity.MAJOR.rank }
                 )
             )
         }
     }
 
     fun updateEditPlan(transform: (EditPlan) -> EditPlan) {
-        _uiState.update { it.copy(editPlan = transform(it.editPlan)) }
+        _uiState.update { st ->
+            val next = transform(st.editPlan)
+            if (next != st.editPlan) {
+                pushUndoSnapshot(st.editPlan)
+            }
+            st.copy(editPlan = next, canUndoEditPlan = editPlanUndoStack.isNotEmpty())
+        }
+    }
+
+    fun undoEditPlan() {
+        val prev = editPlanUndoStack.removeLastOrNull() ?: return
+        _uiState.update {
+            it.copy(
+                editPlan = prev,
+                canUndoEditPlan = editPlanUndoStack.isNotEmpty(),
+                infoMessage = "Undid last edit change."
+            )
+        }
     }
 
     fun applyAutoImprovePlan() {
@@ -865,7 +899,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         val cuts = approved.filter { it.destructive && it.endMs > it.startMs }.map { it.startMs to it.endMs }
         val newSegments = if (cuts.isNotEmpty()) {
-            ColorAndAudioMath.applyApprovedCutsToSegments(0L, meta.durationMs, cuts)
+            val trimmed = ColorAndAudioMath.applyApprovedCutsToSegments(0L, meta.durationMs, cuts)
+            if (trimmed.isEmpty()) {
+                _uiState.update {
+                    it.copy(errorMessage = "Cannot apply cuts: selected ranges remove the entire video. Uncheck one or more cuts.")
+                }
+                return
+            }
+            trimmed
         } else {
             st.editPlan.segments
         }
@@ -876,6 +917,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             st.editPlan.colorGrade
         }
         _uiState.update {
+            pushUndoSnapshot(it.editPlan)
             it.copy(
                 editPlan = it.editPlan.copy(
                     segments = newSegments,
@@ -887,6 +929,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     sharpenAmount = newGrade.sharpness,
                     note = "Applied ${approved.size} approved edit(s) non-destructively to timeline."
                 ),
+                canUndoEditPlan = editPlanUndoStack.isNotEmpty(),
                 infoMessage = "Applied ${approved.size} approved edit(s)."
             )
         }
@@ -943,6 +986,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(errorMessage = "Load a video before exporting.") }
             return
         }
+        val token = sessionGeneration
         val currentSettings = settings.value
         exportJob?.cancel()
         exportJob = viewModelScope.launch {
@@ -963,9 +1007,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     sourceAudio = st.audioAnalysis,
                     editPlan = st.editPlan,
                     onProgress = { msg, frac ->
-                        _uiState.update { it.copy(exportProgressText = msg, exportProgressFraction = frac) }
+                        if (token == sessionGeneration) {
+                            _uiState.update { it.copy(exportProgressText = msg, exportProgressFraction = frac) }
+                        }
                     }
                 )
+                if (token != sessionGeneration) return@launch
                 result.onSuccess { export ->
                     var finalExport = export
                     var comparison: ExportInspectionComparison? = null
@@ -991,6 +1038,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
 
+                    if (token != sessionGeneration) return@launch
                     _uiState.update {
                         it.copy(
                             isExporting = false,
@@ -1008,6 +1056,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
+                    if (token != sessionGeneration) return@launch
                     _uiState.update {
                         it.copy(
                             isExporting = false,
@@ -1104,6 +1153,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(errorMessage = "Load a video before running enhancement.") }
             return
         }
+        val token = sessionGeneration
         val currentSettings = settings.value
         enhanceJob?.cancel()
         enhanceJob = viewModelScope.launch {
@@ -1129,9 +1179,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     scoreTarget = currentSettings.minAcceptableScore,
                     inspector = inspector,
                     onProgress = { msg, frac ->
-                        _uiState.update { it.copy(enhanceProgressText = msg, enhanceProgressFraction = frac) }
+                        if (token == sessionGeneration) {
+                            _uiState.update { it.copy(enhanceProgressText = msg, enhanceProgressFraction = frac) }
+                        }
                     }
                 )
+                if (token != sessionGeneration) return@launch
                 res.onSuccess { enhanced ->
                     _uiState.update {
                         it.copy(
@@ -1144,6 +1197,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
+                    if (token != sessionGeneration) return@launch
                     _uiState.update {
                         it.copy(
                             isEnhancing = false,
@@ -1338,7 +1392,95 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun saveExportedMp4ToUri(sourceFilePath: String, destUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val src = File(sourceFilePath)
+                if (!src.exists() || src.length() <= 0L) {
+                    throw IllegalStateException("Exported MP4 file is missing or empty.")
+                }
+                val out = appContext.contentResolver.openOutputStream(destUri)
+                    ?: throw IllegalStateException("Could not open destination for saving MP4.")
+                out.use { dst ->
+                    src.inputStream().use { input -> input.copyTo(dst) }
+                }
+                _uiState.update { it.copy(infoMessage = "Saved permanent MP4 copy: ${src.name}") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(errorMessage = "Save MP4 failed: ${e.localizedMessage ?: "Write error"}") }
+            }
+        }
+    }
+
+    fun restoreProjectById(projectId: String) {
+        val token = nextSession()
+        editPlanUndoStack.clear()
+        viewModelScope.launch(Dispatchers.IO) {
+            val entity = repository.getProject(projectId)
+            if (token != sessionGeneration) return@launch
+            if (entity == null) {
+                _uiState.update { it.copy(errorMessage = "Saved project not found in local database.") }
+                return@launch
+            }
+            val restored = WeightedScoringEngine.reportFromJson(entity.reportJson, entity.videoUri)
+            if (restored == null) {
+                _uiState.update { it.copy(errorMessage = "Could not restore saved report JSON for ${entity.title}.") }
+                return@launch
+            }
+            _uiState.update {
+                it.copy(
+                    activeProjectId = entity.id,
+                    selectedVideoUri = entity.videoUri.takeIf { u -> u.isNotBlank() },
+                    selectedVideoName = entity.title,
+                    selectedVideoSize = restored.metadata.fileSizeBytes,
+                    currentMetadata = restored.metadata,
+                    extractedFrames = emptyList(),
+                    temporalSamples = emptyList(),
+                    temporalSummary = null,
+                    defectMarkers = emptyList(),
+                    audioAnalysis = null,
+                    activeReport = restored,
+                    selectedFrameIndex = 0,
+                    compareFrameIndex = null,
+                    seekRequestMs = null,
+                    latestExport = null,
+                    latestComparison = null,
+                    latestEnhancement = null,
+                    promptStudioOutput = "",
+                    verifiedInsights = InstagramInsightInput(),
+                    canUndoEditPlan = false,
+                    pipeline = PipelineProgress(
+                        isRunning = false,
+                        currentStage = AnalysisStage.REPORT,
+                        statusDetail = "Restored saved report (${entity.analysisMode})"
+                    ),
+                    currentDestination = StudioDestination.ANALYZE,
+                    infoMessage = "Restored saved report: ${entity.title}"
+                )
+            }
+        }
+    }
+
+    fun toggleSendReferencesOptIn(enabled: Boolean) {
+        updateSettings { it.copy(sendReferencesToGeminiOptIn = enabled) }
+    }
+
+    fun togglePinPrimaryFaceRef(refId: String) {
+        updateSettings { cur ->
+            cur.copy(pinnedPrimaryFaceRefId = if (cur.pinnedPrimaryFaceRefId == refId) null else refId)
+        }
+    }
+
+    fun togglePinPrimaryBodyRef(refId: String) {
+        updateSettings { cur ->
+            cur.copy(pinnedPrimaryBodyRefId = if (cur.pinnedPrimaryBodyRefId == refId) null else refId)
+        }
+    }
+
     fun clearAllLocalData() {
+        nextSession()
+        editPlanUndoStack.clear()
         viewModelScope.launch(Dispatchers.IO) {
             repository.clearProjects()
             repository.clearReferences()
@@ -1346,7 +1488,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             runCatching { File(appContext.filesDir, "refs").deleteRecursively() }
             runCatching { File(appContext.cacheDir, "frames").deleteRecursively() }
             runCatching { File(appContext.cacheDir, "exports").deleteRecursively() }
-            _uiState.update { StudioUiState(infoMessage = "All local projects, references, and cached media cleared.") }
+            _uiState.update {
+                StudioUiState(
+                    infoMessage = "Cleared app-private local data (refs, cached frames/exports, Room DB, prefs). Externally saved MP4s untouched."
+                )
+            }
         }
     }
 
@@ -1354,27 +1500,186 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { settingsRepo.update(transform) }
     }
 
-    private fun selectFramesForGemini(frames: List<ExtractedFrame>, cap: Int): List<ExtractedFrame> {
-        if (frames.size <= cap || cap <= 0) return frames
-        val mustHave = mutableSetOf<Int>()
-        mustHave.add(0)
-        mustHave.add(frames.lastIndex)
-        // Prioritize first 3 seconds hook & anomalies
-        frames.forEachIndexed { idx, f ->
-            if (f.timestampMs <= 3000L || f.isSceneChange || f.isBlackFrame || f.isFrozenFrame) {
-                if (mustHave.size < cap) mustHave.add(idx)
+    /**
+     * Shared selection + Gemini submission helper used identically by [startAnalysis] and [retryCloudAnalysis].
+     * Ensures cut boundary pairs are preserved, missing bitmaps are recovered if possible, and
+     * [ExtractedFrame.submittedToGemini] is updated ONLY AFTER Gemini succeeds (excluding reference images).
+     */
+    private suspend fun prepareAndSubmitGeminiAnalysis(
+        projectId: String,
+        videoUri: Uri,
+        meta: VideoTechnicalMetadata,
+        existingFrames: List<ExtractedFrame>,
+        samples: List<TemporalFrameSample>,
+        audioResult: AudioAnalysisResult,
+        mode: AnalysisMode,
+        preset: ProcessingPreset,
+        language: ReportLanguage,
+        ruhiNoirMode: Boolean,
+        affiliateMode: Boolean,
+        customWeights: Map<String, Double>,
+        minAcceptableScore: Double,
+        temporalSummary: LocalTemporalSummary?,
+        defectMarkers: List<FrameDefectMarker>,
+        onStageStatus: (String) -> Unit
+    ): Pair<AnalysisReport, List<ExtractedFrame>> {
+        val geminiCap = minOf(mode.maxGeminiFrames, preset.maxFrameCap)
+        val measuredCuts = temporalSummary?.sceneCutTimestampsMs.orEmpty()
+
+        val initialPlan = if (samples.isNotEmpty()) {
+            FrameSelectionPlanner.planSelection(samples = samples, cap = geminiCap)
+        } else {
+            FrameSelectionPlanner.planForFrames(
+                frames = existingFrames,
+                cap = geminiCap,
+                measuredCutTimestampsMs = measuredCuts
+            )
+        }
+
+        // Recover any planned frames missing from disk via bounded targeted decode
+        val workingFrames = if (samples.isNotEmpty()) {
+            val targetSamples = initialPlan.selectedSampleIndices.mapNotNull { samples.getOrNull(it) }
+            inspector.retrieveFramesForTimestamps(
+                uri = videoUri,
+                projectId = projectId,
+                existingFrames = existingFrames,
+                targetSamples = targetSamples,
+                maxTotalFrames = maxOf(existingFrames.size, geminiCap + 12)
+            )
+        } else {
+            existingFrames
+        }
+
+        val framePlan = FrameSelectionPlanner.planForFrames(
+            frames = workingFrames,
+            cap = minOf(geminiCap, workingFrames.size),
+            measuredCutTimestampsMs = measuredCuts
+        )
+        val selectedForGemini = framePlan.selectedSampleIndices.mapNotNull { workingFrames.getOrNull(it) }
+
+        val geminiBitmaps = withContext(Dispatchers.IO) {
+            selectedForGemini.mapNotNull { frame ->
+                inspector.loadBitmapForGemini(frame.filePath, maxSide = 512)?.let { frame to it }
             }
         }
-        // Fill remaining evenly across timeline
-        if (mustHave.size < cap) {
-            val step = (frames.size - 1).toFloat() / (cap - 1).coerceAtLeast(1)
-            var i = 0f
-            while (mustHave.size < cap && i < frames.size) {
-                mustHave.add(i.toInt().coerceIn(0, frames.lastIndex))
-                i += step
+        val activeSettings = settings.value
+        val refs = withContext(Dispatchers.IO) {
+            val allModeRefs = repository.getReferencesForMode(ruhiNoirMode)
+            val chosen = ReferenceSelectionPlanner.selectReferences(
+                candidates = allModeRefs.map {
+                    ReferenceCandidate(
+                        id = it.id,
+                        modeTag = it.modeTag,
+                        category = it.category,
+                        label = it.label,
+                        localPath = it.localPath,
+                        authorized = it.authorized,
+                        createdAtMs = it.createdAtMs
+                    )
+                },
+                ruhiNoirMode = ruhiNoirMode,
+                optInEnabled = activeSettings.sendReferencesToGeminiOptIn,
+                pinnedPrimaryFaceRefId = activeSettings.pinnedPrimaryFaceRefId,
+                pinnedPrimaryBodyRefId = activeSettings.pinnedPrimaryBodyRefId,
+                maxCount = 4
+            )
+            chosen.mapNotNull { c -> allModeRefs.firstOrNull { it.id == c.id } }
+        }
+        val refBitmaps = withContext(Dispatchers.IO) {
+            refs.mapNotNull { ref ->
+                inspector.loadBitmapForGemini(ref.localPath, maxSide = 512)?.let { ref.label to it }
             }
         }
-        return mustHave.sorted().take(cap).map { frames[it] }
+
+        val selectionNotes = buildList {
+            add(framePlan.selectionNote)
+            if (framePlan.uncoveredCutTimestampsMs.size > initialPlan.uncoveredCutTimestampsMs.size) {
+                add("Some local cut timestamps fell outside saved thumbnail availability.")
+            }
+            val missingCount = selectedForGemini.size - geminiBitmaps.size
+            if (missingCount > 0) {
+                add("$missingCount selected thumbnail(s) could not be loaded for Gemini submission.")
+            }
+        }
+
+        onStageStatus("Running multimodal inspection (${geminiBitmaps.size} video frames, ${refBitmaps.size} refs)...")
+        val report = try {
+            gemini.analyzeVideo(
+                projectId = projectId,
+                metadata = meta,
+                frames = workingFrames,
+                frameBitmaps = geminiBitmaps,
+                referenceBitmaps = refBitmaps,
+                audioResult = audioResult,
+                mode = mode,
+                preset = preset,
+                language = language,
+                ruhiNoirMode = ruhiNoirMode,
+                affiliateMode = affiliateMode,
+                customWeights = customWeights,
+                minAcceptableScore = minAcceptableScore,
+                temporalSummary = temporalSummary,
+                defectMarkers = defectMarkers,
+                cutPairs = framePlan.cutPairs,
+                selectionNotes = selectionNotes,
+                onStatus = { msg ->
+                    _uiState.update { cur ->
+                        cur.copy(pipeline = cur.pipeline.copy(statusDetail = msg))
+                    }
+                }
+            )
+        } finally {
+            geminiBitmaps.forEach { if (!it.second.isRecycled) it.second.recycle() }
+            refBitmaps.forEach { if (!it.second.isRecycled) it.second.recycle() }
+        }
+
+        // Sync submittedToGemini strictly from successful Gemini video-frame submission (excludes reference images!)
+        val submittedTimestampsSet = report.coverage.geminiSubmittedTimestampsMs.toSet()
+        val submittedDecodedSet = geminiBitmaps.map { it.first.decodedFrameIndex }.toSet()
+        val syncedFrames = workingFrames.map { f ->
+            val wasSent = f.decodedFrameIndex in submittedDecodedSet && f.timestampMs in submittedTimestampsSet
+            f.copy(submittedToGemini = wasSent)
+        }
+        return report to syncedFrames
+    }
+
+    internal fun selectFramesForGemini(
+        frames: List<ExtractedFrame>,
+        cap: Int,
+        measuredCutTimestampsMs: List<Long> = emptyList()
+    ): List<ExtractedFrame> =
+        FrameSelectionPlanner.selectFramesForGemini(frames, cap, measuredCutTimestampsMs)
+
+    private fun mergeProposedActionsPreservingManualEdits(
+        existing: EditPlan,
+        report: AnalysisReport,
+        meta: VideoTechnicalMetadata
+    ): EditPlan {
+        val proposed = ColorAndAudioMath.buildProposedActionsFromPhase2(
+            meta = meta,
+            temporalSummary = report.temporalSummary,
+            defectMarkers = report.defectMarkers,
+            report = report
+        )
+        val hasManualEdits = existing.colorGrade != ColorGradeParams() ||
+            existing.textLayers.isNotEmpty() ||
+            existing.audioConfig.musicUriString != null ||
+            existing.audioConfig.silentExport ||
+            !existing.audioConfig.preserveOriginalAudio ||
+            existing.segments.size > 1 ||
+            (existing.segments.size == 1 && (
+                existing.segments[0].startMs != 0L ||
+                    existing.segments[0].endMs != meta.durationMs ||
+                    existing.segments[0].speedFactor != 1f ||
+                    !existing.segments[0].enabled
+                ))
+        if (hasManualEdits) {
+            return existing.copy(
+                proposedActions = proposed,
+                note = "Manual edits preserved. ${proposed.size} updated Phase 2 suggestion(s) available for review."
+            )
+        }
+        return buildAutoImprovePlan(report, meta)
     }
 
     private fun buildAutoImprovePlan(report: AnalysisReport, meta: VideoTechnicalMetadata): EditPlan {

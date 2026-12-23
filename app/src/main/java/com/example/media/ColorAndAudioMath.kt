@@ -3,12 +3,14 @@ package com.example.media
 import com.example.domain.AnalysisReport
 import com.example.domain.AspectRatioPreset
 import com.example.domain.AudioEditConfig
+import com.example.domain.AudioPolicy
 import com.example.domain.ColorGradeParams
 import com.example.domain.EditPlan
 import com.example.domain.ExportSettings
 import com.example.domain.FrameDefectMarker
 import com.example.domain.LocalTemporalSummary
 import com.example.domain.ProposedEditAction
+import com.example.domain.RenderPlanResolver
 import com.example.domain.ResolutionPreset
 import com.example.domain.TextAnimation
 import com.example.domain.TextOverlayLayer
@@ -455,34 +457,67 @@ object ColorAndAudioMath {
         if (safeEnd - cursor >= 180L) {
             kept.add(TimelineSegmentEdit(startMs = cursor, endMs = safeEnd, label = "Shot ${kept.size + 1}"))
         }
-        return if (kept.isEmpty()) {
-            listOf(TimelineSegmentEdit(startMs = baseStartMs, endMs = safeEnd, label = "Main Clip"))
-        } else {
-            kept
-        }
+        return kept
     }
 
     /**
      * Determines whether an EditPlan can safely use instant lossless MediaMuxer copy
-     * without losing any visual, text, timeline, speed, aspect-ratio, or audio DSP edits.
+     * without losing any trim, cut, visual, text, timeline, speed, aspect-ratio, or audio DSP edits.
+     * Delegates to RenderPlanResolver as the single source of truth.
      */
-    fun canUseLosslessRemux(plan: EditPlan, durationMs: Long): Boolean {
-        val hasMultiSeg = plan.segments.count { it.enabled } > 1 ||
-            plan.segments.any { it.enabled && (abs(it.speedFactor - 1f) > 0.01f) } ||
-            plan.segments.any { !it.enabled }
-        val hasColor = !plan.colorGrade.isIdentity() ||
-            plan.exposureOffset != 0f || abs(plan.contrastFactor - 1f) > 0.005f ||
-            abs(plan.saturationFactor - 1f) > 0.005f || plan.warmthOffset != 0f || plan.sharpenAmount > 0.005f
-        val hasText = plan.textLayers.any { it.text.isNotBlank() } || plan.textOverlay.isNotBlank()
-        val hasAudioDsp = plan.audioConfig.requiresAudioProcessing() || abs(plan.audioGainDb) > 0.1f
-        val hasScalingOrFps = plan.exportSettings.resolution != ResolutionPreset.ORIGINAL ||
-            plan.exportSettings.aspectRatio != AspectRatioPreset.ORIGINAL ||
-            plan.exportSettings.fps != com.example.domain.FpsPreset.ORIGINAL ||
-            plan.exportSettings.videoCodec != com.example.domain.VideoCodecOption.H264_AVC ||
-            plan.exportSettings.bitrateMbps > 0f
-        val hasSpeed = abs(plan.speedFactor - 1f) > 0.01f
-        val hasRotation = plan.rotationDegrees != 0 || plan.exportSettings.rotationDegrees != 0
-        return !hasMultiSeg && !hasColor && !hasText && !hasAudioDsp && !hasScalingOrFps && !hasSpeed && !hasRotation && durationMs > 0L
+    fun canUseLosslessRemux(plan: EditPlan, durationMs: Long, sourceMeta: VideoTechnicalMetadata? = null): Boolean {
+        val meta = sourceMeta ?: VideoTechnicalMetadata(
+            uriString = "",
+            displayName = "",
+            mimeType = "video/mp4",
+            fileSizeBytes = 0L,
+            durationMs = durationMs.coerceAtLeast(0L),
+            width = 1080,
+            height = 1920,
+            rotationDegrees = 0,
+            displayAspectRatio = "9:16",
+            averageFps = null,
+            estimatedFrameCount = null,
+            isVfrDetected = null,
+            videoCodec = "video/avc",
+            audioCodec = null,
+            videoBitrateBps = null,
+            audioBitrateBps = null,
+            colorStandard = null,
+            colorTransfer = null,
+            colorRange = null,
+            isHdr = false,
+            audioSampleRateHz = null,
+            audioChannelCount = null,
+            hasAudio = true,
+            keyframeCountMeasured = null,
+            corruptedSampleCount = 0,
+            measuredBlackFrames = 0,
+            measuredFrozenFrames = 0,
+            measuredDuplicateFrames = 0,
+            measuredSceneChanges = 0,
+            timingIrregularityCount = 0
+        )
+        return RenderPlanResolver.resolve(plan, meta).canUseLosslessRemux
+    }
+
+    /**
+     * Computes conservative per-stem headroom gain when mixing original audio + background music
+     * inside Media3 Composition (which sums individual sequences without a post-mix mastering limiter).
+     */
+    fun computeMixHeadroomGain(
+        audioPolicy: AudioPolicy,
+        originalVolume: Float,
+        musicVolume: Float,
+        preventClipping: Boolean
+    ): Float {
+        if (audioPolicy != AudioPolicy.ORIGINAL_PLUS_MUSIC || !preventClipping) return 1f
+        val combinedPeak = originalVolume.coerceAtLeast(0f) + musicVolume.coerceAtLeast(0f)
+        return if (combinedPeak > 0.90f) {
+            (0.90f / combinedPeak).coerceIn(0.25f, 1f)
+        } else {
+            1f
+        }
     }
 
     /**

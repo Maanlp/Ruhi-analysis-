@@ -127,7 +127,7 @@ fun FrameInspectorScreen(
             FrameFilter.GEMINI -> frames.filter { it.submittedToGemini }
             FrameFilter.BLACK_FROZEN -> frames.filter { it.isBlackFrame || it.isFrozenFrame || it.isDuplicateFrame }
             FrameFilter.BLUR_NOISE -> frames.filter { it.isBlurryFrame || it.isExposureJump || it.blockinessScore > 0.35f }
-        }.ifEmpty { frames }
+        }
     }
 
     val activeIdx = uiState.selectedFrameIndex.coerceIn(0, frames.lastIndex)
@@ -322,6 +322,20 @@ fun FrameInspectorScreen(
                             )
                         }
                     }
+                    if (!frame.isExactDecoded) {
+                        Surface(
+                            modifier = Modifier.align(Alignment.BottomStart).padding(10.dp),
+                            shape = RoundedCornerShape(6.dp),
+                            color = VerdictAmber.copy(alpha = 0.9f)
+                        ) {
+                            Text(
+                                text = "SEEK (${frame.retrievalMethod})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.Black,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = { zoomScale = 1f; offsetX = 0f; offsetY = 0f; activeCrop = CropPreset.FULL },
                         modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp).testTag("reset_zoom_btn")
@@ -436,60 +450,192 @@ fun FrameInspectorScreen(
             }
         }
 
-        // Filmstrip selector with defect marker dots
+        // Filmstrip selector with honest empty state when filter matches 0 frames
         item {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(filteredFrames, key = { it.index }) { f ->
-                    val selected = f.index == activeIdx
-                    val hasDefect = f.isBlackFrame || f.isFrozenFrame || f.isBlurryFrame || f.isExposureJump || f.flickerDelta > 14f
-                    val borderCol = when {
-                        selected -> MaterialTheme.colorScheme.primary
-                        f.isBlackFrame -> VerdictCrimson
-                        hasDefect -> VerdictAmber
-                        f.isSceneChange -> VerdictEmerald
-                        else -> MaterialTheme.colorScheme.outlineVariant
-                    }
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier
-                            .width(74.dp)
-                            .clickable {
-                                if (compareFrame != null && f.index != activeIdx) {
-                                    onSetCompareFrame(f.index)
-                                } else {
-                                    onSelectFrame(f.index)
+            if (filteredFrames.isEmpty()) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = when (filter) {
+                            FrameFilter.GEMINI -> "No video frames are marked as submitted to Gemini yet (Gemini did not complete or no matching frames were sent)."
+                            FrameFilter.CUTS -> "No saved scene-cut boundary frames found."
+                            else -> "No saved frames match the '${filter.label}' filter."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            } else {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(filteredFrames, key = { it.index }) { f ->
+                        val selected = f.index == activeIdx
+                        val hasDefect = f.isBlackFrame || f.isFrozenFrame || f.isBlurryFrame || f.isExposureJump || f.flickerDelta > 14f
+                        val borderCol = when {
+                            selected -> MaterialTheme.colorScheme.primary
+                            f.isBlackFrame -> VerdictCrimson
+                            hasDefect -> VerdictAmber
+                            f.isSceneChange -> VerdictEmerald
+                            else -> MaterialTheme.colorScheme.outlineVariant
+                        }
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .width(74.dp)
+                                .clickable {
+                                    if (compareFrame != null && f.index != activeIdx) {
+                                        onSetCompareFrame(f.index)
+                                    } else {
+                                        onSelectFrame(f.index)
+                                    }
+                                }
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 74.dp, height = 92.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .border(if (selected) 2.dp else 1.dp, borderCol, RoundedCornerShape(8.dp))
+                            ) {
+                                AsyncImage(
+                                    model = File(f.filePath),
+                                    contentDescription = "Thumb ${f.index}",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                if (hasDefect) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(4.dp)
+                                            .size(8.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(if (f.isBlackFrame) VerdictCrimson else VerdictAmber)
+                                    )
+                                }
+                                if (f.submittedToGemini) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomStart)
+                                            .padding(4.dp)
+                                            .background(VerdictEmerald.copy(alpha = 0.9f), RoundedCornerShape(3.dp))
+                                            .padding(horizontal = 3.dp, vertical = 1.dp)
+                                    ) {
+                                        Text("AI", style = MaterialTheme.typography.labelSmall, color = Color.Black)
+                                    }
                                 }
                             }
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(width = 74.dp, height = 92.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .border(if (selected) 2.dp else 1.dp, borderCol, RoundedCornerShape(8.dp))
-                        ) {
-                            AsyncImage(
-                                model = File(f.filePath),
-                                contentDescription = "Thumb ${f.index}",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                formatTimecode(f.timestampMs),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            if (hasDefect) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(4.dp)
-                                        .size(8.dp)
-                                        .clip(RoundedCornerShape(4.dp))
-                                        .background(if (f.isBlackFrame) VerdictCrimson else VerdictAmber)
-                                )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Side-by-side cut boundary evidence (retains every measured cut separately from creative judgments)
+        val cutReviews = uiState.activeReport?.cutReviews.orEmpty()
+        if (cutReviews.isNotEmpty()) {
+            item {
+                StudioCard {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        SectionHeader(
+                            title = "Cut Boundary Pairs (${cutReviews.size})",
+                            subtitle = "Before/after evidence — angle change alone is not a continuity error"
+                        )
+                        cutReviews.forEach { cut ->
+                            val bFrame = cut.beforeFrameIndex?.let { frames.getOrNull(it) }
+                            val aFrame = cut.afterFrameIndex?.let { frames.getOrNull(it) }
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "Cut #${cut.cutIndex + 1} • ${formatTimecode(cut.cutTimestampMs)}",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            when (cut.classification) {
+                                                "deliberate_cut" -> "Deliberate Cut"
+                                                "possible_continuity_jump" -> "Possible Jump"
+                                                "pending_review" -> "Pending Review"
+                                                else -> "Insufficient Evidence"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = when (cut.classification) {
+                                                "deliberate_cut" -> VerdictEmerald
+                                                "possible_continuity_jump" -> VerdictAmber
+                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            }
+                                        )
+                                    }
+                                    if (bFrame != null && aFrame != null) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().height(110.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            listOf("BEFORE" to bFrame, "AFTER" to aFrame).forEach { (lbl, bf) ->
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .fillMaxSize()
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(Color.Black)
+                                                        .clickable {
+                                                            compareWithRef = false
+                                                            onSelectFrame(bFrame.index)
+                                                            onSetCompareFrame(aFrame.index)
+                                                        }
+                                                ) {
+                                                    AsyncImage(
+                                                        model = File(bf.filePath),
+                                                        contentDescription = "$lbl cut frame at ${formatTimecode(bf.timestampMs)}",
+                                                        contentScale = ContentScale.Crop,
+                                                        modifier = Modifier.fillMaxSize()
+                                                    )
+                                                    Text(
+                                                        "$lbl ${formatTimecode(bf.timestampMs)}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = Color.White,
+                                                        modifier = Modifier
+                                                            .align(Alignment.BottomStart)
+                                                            .padding(4.dp)
+                                                            .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(3.dp))
+                                                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        Text(
+                                            "Pair incomplete — before: ${cut.beforeTimestampMs?.let { formatTimecode(it) } ?: "unavailable"}, after: ${formatTimecode(cut.afterTimestampMs)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = VerdictAmber
+                                        )
+                                    }
+                                    Text(cut.observation, style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        "Conf: ${cut.confidence} • ${if (cut.submittedToGemini) "Gemini reviewed" else "Local only"} • ${cut.retrievalAccuracy} • Fix: ${cut.recommendedFix}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             }
                         }
-                        Spacer(Modifier.height(3.dp))
-                        Text(
-                            formatTimecode(f.timestampMs),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
                 }
             }

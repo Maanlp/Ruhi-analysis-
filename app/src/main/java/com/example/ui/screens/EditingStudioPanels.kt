@@ -356,8 +356,19 @@ internal fun TimelinePanel(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Seamless Loop Prep (Match In/Out)", style = MaterialTheme.typography.titleSmall)
-                    Switch(checked = plan.loopPrep, onCheckedChange = { l -> onUpdateEditPlan { it.copy(loopPrep = l) } })
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            "Seamless Loop Prep (Match In/Out)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            "Unavailable in current export pipeline (requires visual/audio crossfade compositor).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = false, enabled = false, onCheckedChange = {})
                 }
             }
         }

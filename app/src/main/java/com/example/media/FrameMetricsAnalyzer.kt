@@ -328,7 +328,10 @@ object FrameMetricsAnalyzer {
         processingTimeMs: Long,
         decoderName: String,
         usedSequentialMediaCodec: Boolean,
-        extraLimitations: List<String> = emptyList()
+        extraLimitations: List<String> = emptyList(),
+        decoderFallbackReason: String? = null,
+        decodeTruncated: Boolean = false,
+        decodeTruncationReason: String? = null
     ): Pair<LocalTemporalSummary, List<FrameDefectMarker>> {
         if (samples.isEmpty()) {
             val summary = LocalTemporalSummary(
@@ -354,7 +357,13 @@ object FrameMetricsAnalyzer {
                 avgBlockiness = 0f,
                 avgWarmthIndex = 0f,
                 dynamicRangeProxy = 0f,
-                limitations = (extraLimitations + "No frames could be decoded for local inspection.").distinct()
+                limitations = (extraLimitations + listOfNotNull(decoderFallbackReason, decodeTruncationReason) + "No frames could be decoded for local inspection.").distinct(),
+                totalSceneCutCount = 0,
+                sceneCutListTruncated = false,
+                decoderFallbackUsed = !usedSequentialMediaCodec,
+                decoderFallbackReason = decoderFallbackReason,
+                decodeTruncated = decodeTruncated,
+                decodeTruncationReason = decodeTruncationReason
             )
             return summary to emptyList()
         }
@@ -534,12 +543,23 @@ object FrameMetricsAnalyzer {
         }
 
         val n = samples.size.toDouble()
+        val cutListMax = 64
+        val cutListTruncated = sceneTs.size > cutListMax
         val limitations = buildList {
             add("On-device face-embedding model is not bundled; character identity is evaluated visually by Gemini against uploaded references (no fabricated similarity %).")
-            add("Lip-sync verification is marked unverified; a dedicated audiovisual alignment model is required.")
+            add("Lip-sync verification is marked unverified unless clip is confirmed non-speech; PCM statistics alone cannot verify mouth alignment or dialogue.")
             add("Local temporal checks use luminance/block deltas on a 64×64 grid rather than dense GPU optical flow.")
             if (skippedFrameCount > 0) {
                 add("$skippedFrameCount frame(s) were skipped or could not be converted during decoding.")
+            }
+            if (cutListTruncated) {
+                add("Detected ${sceneTs.size} scene cuts; displayed list capped at $cutListMax timestamps (exact total preserved).")
+            }
+            if (decodeTruncated && !decodeTruncationReason.isNullOrBlank()) {
+                add(decodeTruncationReason)
+            }
+            if (!usedSequentialMediaCodec && !decoderFallbackReason.isNullOrBlank()) {
+                add(decoderFallbackReason)
             }
             addAll(extraLimitations)
         }.distinct()
@@ -558,7 +578,7 @@ object FrameMetricsAnalyzer {
             blurryFrameCount = blurryCount,
             blockyFrameCount = blockyCount,
             exposureShiftCount = expShiftCount,
-            sceneCutTimestampsMs = sceneTs.take(20),
+            sceneCutTimestampsMs = sceneTs.take(cutListMax),
             avgLuminance = (sumLuma / n).toFloat(),
             avgContrast = (sumContrast / n).toFloat(),
             avgSaturation = (sumSat / n).toFloat(),
@@ -567,7 +587,13 @@ object FrameMetricsAnalyzer {
             avgBlockiness = (sumBlock / n).toFloat(),
             avgWarmthIndex = (sumWarmth / n).toFloat(),
             dynamicRangeProxy = (maxLuma - minLuma).coerceAtLeast(0f),
-            limitations = limitations
+            limitations = limitations,
+            totalSceneCutCount = sceneTs.size,
+            sceneCutListTruncated = cutListTruncated,
+            decoderFallbackUsed = !usedSequentialMediaCodec,
+            decoderFallbackReason = decoderFallbackReason,
+            decodeTruncated = decodeTruncated,
+            decodeTruncationReason = decodeTruncationReason
         )
         return summary to markers.sortedBy { it.timestampMs }
     }

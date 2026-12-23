@@ -25,7 +25,10 @@ data class StudioSettings(
     val ruhiNoirMode: Boolean = true,
     val affiliateMode: Boolean = false,
     val minAcceptableScore: Double = 9.5,
-    val customWeights: Map<String, Double> = WeightedScoringEngine.defaultWeights()
+    val customWeights: Map<String, Double> = WeightedScoringEngine.defaultWeights(),
+    val sendReferencesToGeminiOptIn: Boolean = false,
+    val pinnedPrimaryFaceRefId: String? = null,
+    val pinnedPrimaryBodyRefId: String? = null
 )
 
 class SettingsRepository(private val context: Context) {
@@ -38,6 +41,9 @@ class SettingsRepository(private val context: Context) {
         val AFFILIATE = booleanPreferencesKey("affiliate_mode")
         val MIN_SCORE = doublePreferencesKey("min_acceptable_score")
         val WEIGHTS_JSON = stringPreferencesKey("custom_weights_json")
+        val SEND_REFS_OPT_IN = booleanPreferencesKey("send_refs_gemini_opt_in")
+        val PINNED_FACE_REF_ID = stringPreferencesKey("pinned_primary_face_ref_id")
+        val PINNED_BODY_REF_ID = stringPreferencesKey("pinned_primary_body_ref_id")
     }
 
     val settings: Flow<StudioSettings> = context.studioDataStore.data.map { prefs ->
@@ -60,7 +66,10 @@ class SettingsRepository(private val context: Context) {
             ruhiNoirMode = prefs[Keys.RUHI_NOIR] ?: true,
             affiliateMode = prefs[Keys.AFFILIATE] ?: false,
             minAcceptableScore = prefs[Keys.MIN_SCORE] ?: 9.5,
-            customWeights = weights
+            customWeights = weights,
+            sendReferencesToGeminiOptIn = prefs[Keys.SEND_REFS_OPT_IN] ?: false,
+            pinnedPrimaryFaceRefId = prefs[Keys.PINNED_FACE_REF_ID]?.takeIf { it.isNotBlank() },
+            pinnedPrimaryBodyRefId = prefs[Keys.PINNED_BODY_REF_ID]?.takeIf { it.isNotBlank() }
         )
     }
 
@@ -80,7 +89,10 @@ class SettingsRepository(private val context: Context) {
                 ruhiNoirMode = prefs[Keys.RUHI_NOIR] ?: true,
                 affiliateMode = prefs[Keys.AFFILIATE] ?: false,
                 minAcceptableScore = prefs[Keys.MIN_SCORE] ?: 9.5,
-                customWeights = parseWeights(prefs[Keys.WEIGHTS_JSON])
+                customWeights = parseWeights(prefs[Keys.WEIGHTS_JSON]),
+                sendReferencesToGeminiOptIn = prefs[Keys.SEND_REFS_OPT_IN] ?: false,
+                pinnedPrimaryFaceRefId = prefs[Keys.PINNED_FACE_REF_ID]?.takeIf { it.isNotBlank() },
+                pinnedPrimaryBodyRefId = prefs[Keys.PINNED_BODY_REF_ID]?.takeIf { it.isNotBlank() }
             )
             val updated = transform(current)
             prefs[Keys.DARK_THEME] = updated.darkTheme
@@ -93,6 +105,17 @@ class SettingsRepository(private val context: Context) {
             val obj = JSONObject()
             updated.customWeights.forEach { (k, v) -> obj.put(k, v) }
             prefs[Keys.WEIGHTS_JSON] = obj.toString()
+            prefs[Keys.SEND_REFS_OPT_IN] = updated.sendReferencesToGeminiOptIn
+            if (updated.pinnedPrimaryFaceRefId.isNullOrBlank()) {
+                prefs.remove(Keys.PINNED_FACE_REF_ID)
+            } else {
+                prefs[Keys.PINNED_FACE_REF_ID] = updated.pinnedPrimaryFaceRefId
+            }
+            if (updated.pinnedPrimaryBodyRefId.isNullOrBlank()) {
+                prefs.remove(Keys.PINNED_BODY_REF_ID)
+            } else {
+                prefs[Keys.PINNED_BODY_REF_ID] = updated.pinnedPrimaryBodyRefId
+            }
         }
     }
 

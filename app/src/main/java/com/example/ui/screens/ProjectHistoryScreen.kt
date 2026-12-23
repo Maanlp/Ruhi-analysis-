@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -59,6 +60,7 @@ import java.util.Locale
 fun ProjectHistoryScreen(
     projects: List<ProjectEntity>,
     minAcceptableScore: Double = 9.5,
+    onRestoreProject: (String) -> Unit = {},
     onDeleteProject: (ProjectEntity) -> Unit,
     onClearAllData: () -> Unit,
     onNavigate: (StudioDestination) -> Unit
@@ -79,7 +81,16 @@ fun ProjectHistoryScreen(
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("Clear all local data?") },
-            text = { Text("This permanently deletes all saved projects, reports, character reference images, and cached frames on this device.") },
+            text = {
+                Text(
+                    "Deletes app-private local data only:\n" +
+                        "• files/refs (reference images)\n" +
+                        "• cache/frames (extracted inspection frames)\n" +
+                        "• cache/exports (temporary exported MP4s)\n" +
+                        "• Room DB (ruhi_noir_studio.db) & app preferences\n\n" +
+                        "MP4 copies you saved externally via Save MP4 or Share are never erased."
+                )
+            },
             confirmButton = {
                 TextButton(
                     onClick = { confirmClear = false; onClearAllData() },
@@ -130,7 +141,11 @@ fun ProjectHistoryScreen(
             }
         } else {
             items(filtered, key = { it.id }) { proj ->
-                StudioCard {
+                StudioCard(
+                    modifier = Modifier
+                        .clickable { onRestoreProject(proj.id) }
+                        .testTag("restore_project_${proj.id}")
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -161,7 +176,7 @@ fun ProjectHistoryScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                "${proj.resolutionLabel} • ${formatTimecode(proj.durationMs)} • ${proj.verdict}",
+                                "${proj.resolutionLabel} • ${formatTimecode(proj.durationMs)} • ${proj.verdict} • Tap to restore",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (proj.originalScore >= minAcceptableScore && proj.criticalIssueCount == 0) VerdictEmerald else VerdictAmber,
                                 maxLines = 1,

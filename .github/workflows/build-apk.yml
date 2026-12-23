@@ -68,7 +68,7 @@ jobs:
           SDKMGR="$(command -v sdkmanager || ls "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | tail -n 1 || true)"
           if [ -n "$SDKMGR" ]; then
             yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
-            "$SDKMGR" "platform-tools" "platforms;android-36" > /dev/null 2>&1 || true
+            "$SDKMGR" "platform-tools" "platforms;android-37" > /dev/null 2>&1 || true
           else
             echo "sdkmanager not found; relying on pre-installed SDK components"
           fi
@@ -157,6 +157,10 @@ jobs:
               sys.exit(1)
           print("Validated recaptcha_site_key resource is present and non-empty (value hidden).")
           PYEOF
+
+      - name: Run unit tests, lint, and release Kotlin compilation
+        run: |
+          /tmp/gradle-9.3.1/bin/gradle :app:testDebugUnitTest :app:lintDebug :app:compileReleaseKotlin --no-daemon --stacktrace
 
       - name: Restore persistent keystore & build Signed Release APK
         if: ${{ steps.variant.outputs.build_type == 'release' }}
@@ -251,17 +255,18 @@ jobs:
           name: Ruhi-Noir-APK-${{ steps.variant.outputs.build_type }}
           path: ${{ steps.build_release.outputs.apk_file || steps.build_debug.outputs.apk_file }}
 
-      - name: Publish APK to GitHub Releases
+      - name: Publish Signed Release APK to GitHub Releases
+        if: ${{ steps.variant.outputs.build_type == 'release' }}
         uses: softprops/action-gh-release@v3
         with:
           tag_name: latest
-          name: "Ruhi Noir — Latest ${{ steps.variant.outputs.build_type }} APK"
+          name: "Ruhi Noir — Latest Signed Release APK"
           body: |
-            Automated `${{ steps.variant.outputs.build_type }}` APK build from `main`.
-            - Artifact: `${{ steps.build_release.outputs.apk_file || steps.build_debug.outputs.apk_file }}`
+            Automated signed `release` APK build from `main`.
+            - Artifact: `${{ steps.build_release.outputs.apk_file }}`
             - Signature verified via `apksigner verify`
             - SHA-256: `${{ steps.sig.outputs.sha256 }}`
-          files: ${{ steps.build_release.outputs.apk_file || steps.build_debug.outputs.apk_file }}
+          files: ${{ steps.build_release.outputs.apk_file }}
           make_latest: "true"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -16,9 +16,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CompareArrows
+import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
@@ -70,12 +72,14 @@ fun EditingStudioScreen(
     onPickMusic: () -> Unit,
     onClearMusic: () -> Unit,
     onUpdateEditPlan: ((EditPlan) -> EditPlan) -> Unit,
+    onUndoEditPlan: () -> Unit = {},
     onAutoImprove: () -> Unit,
     onToggleProposal: (String) -> Unit,
     onApplyApprovedProposals: () -> Unit,
     onExportMp4: () -> Unit,
     onCancelExport: () -> Unit,
     onShareExport: (String) -> Unit,
+    onSaveExportMp4: (String) -> Unit = {},
     onUpdateEnhancementConfig: ((EnhancementConfig) -> EnhancementConfig) -> Unit,
     onRefreshDeviceProfile: () -> Unit,
     onImportModel: (ModelSlotId) -> Unit,
@@ -177,6 +181,7 @@ fun EditingStudioScreen(
                     onEnhanceVideo = onEnhanceVideo,
                     onCancelEnhancement = onCancelEnhancement,
                     onShareEnhanced = onShareExport,
+                    onSaveEnhanced = onSaveExportMp4,
                     onNavigate = onNavigate
                 )
                 EditTab.EXPORT -> ExportSettingsPanel(
@@ -194,16 +199,27 @@ fun EditingStudioScreen(
             StudioCard {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Media3 MP4 Export & Verify", style = MaterialTheme.typography.titleMedium)
-                        OutlinedButton(onClick = {
-                            onUpdateEditPlan {
-                                EditPlan(
-                                    trimStartMs = 0L,
-                                    trimEndMs = meta.durationMs,
-                                    segments = listOf(TimelineSegmentEdit(startMs = 0L, endMs = meta.durationMs, label = "Main Clip"))
-                                )
+                        Text("Media3 MP4 Export & Verify", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                onClick = onUndoEditPlan,
+                                enabled = uiState.canUndoEditPlan,
+                                modifier = Modifier.testTag("undo_edit_plan_btn")
+                            ) {
+                                Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "Undo last edit", modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Undo")
                             }
-                        }) { Text("Reset All") }
+                            OutlinedButton(onClick = {
+                                onUpdateEditPlan {
+                                    EditPlan(
+                                        trimStartMs = 0L,
+                                        trimEndMs = meta.durationMs,
+                                        segments = listOf(TimelineSegmentEdit(startMs = 0L, endMs = meta.durationMs, label = "Main Clip"))
+                                    )
+                                }
+                            }) { Text("Reset") }
+                        }
                     }
 
                     if (uiState.isExporting || uiState.isVerifyingExport) {
@@ -280,13 +296,21 @@ fun EditingStudioScreen(
                                 Spacer(Modifier.width(4.dp))
                                 Text("Compare")
                             }
+                            OutlinedButton(
+                                onClick = { onSaveExportMp4(exp.filePath) },
+                                modifier = Modifier.weight(1f).testTag("save_mp4_button")
+                            ) {
+                                Icon(Icons.Outlined.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Save MP4")
+                            }
                             Button(
                                 onClick = { onShareExport(exp.filePath) },
                                 modifier = Modifier.weight(1f).testTag("share_mp4_button")
                             ) {
                                 Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Share MP4")
+                                Text("Share")
                             }
                         }
                     }
