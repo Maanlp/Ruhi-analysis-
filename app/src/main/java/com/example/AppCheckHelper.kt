@@ -177,7 +177,7 @@ fun verifyAppCheckStatus(
                 val lower = safeError.lowercase()
 
                 val (state, detail) = when {
-                    "403" in lower && ("attestation" in lower || "app check" in lower || "app attestation" in lower || "forbidden" in lower) -> {
+                    "403" in lower && ("attestation" in lower || "app check" in lower || "appcheck" in lower || "app attestation" in lower) -> {
                         val hint = if (BuildConfig.DEBUG) {
                             "App Check attestation rejected (HTTP 403). Debug builds on a standalone phone require a registered debug token or a signed release APK with reCAPTCHA Enterprise."
                         } else {

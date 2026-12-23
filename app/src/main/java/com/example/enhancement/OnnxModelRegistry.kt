@@ -1,5 +1,6 @@
 package com.example.enhancement
 
+import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
@@ -163,12 +164,22 @@ class OnnxModelRegistry(private val context: Context) {
                 env.createSession(file.absolutePath, sessionOpts).use { session ->
                     val inputs = session.inputNames.toList()
                     val outputs = session.outputNames.toList()
-                    val inShape = session.inputInfo[inputs.firstOrNull()]?.info?.let { info ->
-                        (info as? TensorInfo)?.shape?.joinToString(prefix = "[", postfix = "]")
-                    }
-                    val outShape = session.outputInfo[outputs.firstOrNull()]?.info?.let { info ->
-                        (info as? TensorInfo)?.shape?.joinToString(prefix = "[", postfix = "]")
-                    }
+                    val inInfo = session.inputInfo[inputs.firstOrNull()]?.info as? TensorInfo
+                    val outInfo = session.outputInfo[outputs.firstOrNull()]?.info as? TensorInfo
+                    val inShape = inInfo?.shape?.joinToString(prefix = "[", postfix = "]")
+                    val outShape = outInfo?.shape?.joinToString(prefix = "[", postfix = "]")
+                    val srIncompatibleReason = if (slot == ModelSlotId.SUPER_RESOLUTION && inputs.isNotEmpty() && outputs.isNotEmpty()) {
+                        when {
+                            inInfo == null || outInfo == null -> "Super-Resolution input/output must be tensor types."
+                            inInfo.type != OnnxJavaType.FLOAT || outInfo.type != OnnxJavaType.FLOAT ->
+                                "Super-Resolution requires float32 tensors (got ${inInfo.type} -> ${outInfo.type}). FP16/INT8 models are not yet supported."
+                            inInfo.shape.size != 4 || outInfo.shape.size != 4 ->
+                                "Super-Resolution requires rank-4 NCHW tensors [1,3,H,W] (got $inShape -> $outShape)."
+                            (inInfo.shape[1] != -1L && inInfo.shape[1] != 3L) || (outInfo.shape[1] != -1L && outInfo.shape[1] != 3L) ->
+                                "Super-Resolution requires 3 RGB channels in NCHW layout (got $inShape -> $outShape)."
+                            else -> null
+                        }
+                    } else null
                     if (inputs.isEmpty() || outputs.isEmpty()) {
                         InstalledModelStatus(
                             slot = slot,
@@ -178,6 +189,20 @@ class OnnxModelRegistry(private val context: Context) {
                             fileSizeBytes = file.length(),
                             sha256Hex = sha,
                             statusMessage = "Invalid ONNX graph: missing input or output tensors."
+                        )
+                    } else if (srIncompatibleReason != null) {
+                        InstalledModelStatus(
+                            slot = slot,
+                            isInstalled = true,
+                            isValidated = false,
+                            localPath = file.absolutePath,
+                            fileSizeBytes = file.length(),
+                            inputNames = inputs,
+                            outputNames = outputs,
+                            sha256Hex = sha,
+                            inputShapeDesc = inShape,
+                            outputShapeDesc = outShape,
+                            statusMessage = "Incompatible ONNX model: $srIncompatibleReason"
                         )
                     } else {
                         InstalledModelStatus(
@@ -220,6 +245,33 @@ class OnnxModelRegistry(private val context: Context) {
     }
 
     /**
+     * Opens a reusable ONNX Runtime session for the validated Super-Resolution model so batch video
+     * processing validates SHA-256 and loads weights once instead of per frame.
+     */
+    suspend fun <T> withValidatedSuperResSession(
+        useNnapi: Boolean = false,
+        block: suspend (OrtEnvironment, OrtSession) -> T
+    ): T = withContext(Dispatchers.Default) {
+        val status = getStatus(ModelSlotId.SUPER_RESOLUTION)
+        if (!status.isValidated || status.localPath == null) {
+            throw IllegalStateException("Super-Resolution ONNX model not installed or failed validation.")
+        }
+        val env = OrtEnvironment.getEnvironment()
+        val opts = OrtSession.SessionOptions().apply {
+            setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 4))
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            if (useNnapi) {
+                runCatching { addNnapi() }
+            }
+        }
+        opts.use { sessionOpts ->
+            env.createSession(status.localPath, sessionOpts).use { session ->
+                block(env, session)
+            }
+        }
+    }
+
+    /**
      * Runs genuine overlapping tiled NCHW float32 ONNX super-resolution inference on a single Bitmap.
      * Uses scaled overlap feathering (overlap * scale) so tile seams remain invisible,
      * validates rank/channel shapes safely, and verifies available JVM heap before allocating buffers.
@@ -230,160 +282,175 @@ class OnnxModelRegistry(private val context: Context) {
         tileSize: Int,
         overlap: Int = 16,
         useNnapi: Boolean = false
+    ): Bitmap = withValidatedSuperResSession(useNnapi = useNnapi) { env, session ->
+        runTiledSuperResolutionWithSession(
+            env = env,
+            session = session,
+            src = src,
+            tileSize = tileSize,
+            overlap = overlap
+        )
+    }
+
+    /**
+     * Runs tiled NCHW float32 ONNX super-resolution using an already-opened [OrtSession].
+     */
+    suspend fun runTiledSuperResolutionWithSession(
+        env: OrtEnvironment,
+        session: OrtSession,
+        src: Bitmap,
+        tileSize: Int,
+        overlap: Int = 16
     ): Bitmap = withContext(Dispatchers.Default) {
-        val status = getStatus(ModelSlotId.SUPER_RESOLUTION)
-        if (!status.isValidated || status.localPath == null) {
-            throw IllegalStateException("Super-Resolution ONNX model not installed or failed validation.")
-        }
+        val inputName = session.inputNames.first()
+        val srcW = src.width
+        val srcH = src.height
+        val safeTile = tileSize.coerceAtLeast(64)
+        val safeOverlap = overlap.coerceIn(4, safeTile / 4)
+        val step = (safeTile - safeOverlap).coerceAtLeast(32)
 
-        val env = OrtEnvironment.getEnvironment()
-        val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 4))
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            if (useNnapi) {
-                runCatching { addNnapi() }
-            }
-        }
+        val yStarts = buildTileStarts(srcH, safeTile, step)
+        val xStarts = buildTileStarts(srcW, safeTile, step)
 
-        opts.use { sessionOpts ->
-            env.createSession(status.localPath, sessionOpts).use { session ->
-                val inputName = session.inputNames.first()
-                val srcW = src.width
-                val srcH = src.height
-                val safeTile = tileSize.coerceAtLeast(64)
-                val safeOverlap = overlap.coerceIn(4, safeTile / 4)
-                val step = (safeTile - safeOverlap).coerceAtLeast(32)
+        var scale = 0
+        var outBitmap: Bitmap? = null
+        var outPixels: IntArray? = null
+        var weights: FloatArray? = null
+        var accR: FloatArray? = null
+        var accG: FloatArray? = null
+        var accB: FloatArray? = null
 
-                var scale = 0
-                var outBitmap: Bitmap? = null
-                var outPixels: IntArray? = null
-                var weights: FloatArray? = null
-                var accR: FloatArray? = null
-                var accG: FloatArray? = null
-                var accB: FloatArray? = null
+        try {
+            for (y in yStarts) {
+                for (x in xStarts) {
+                    coroutineContext.ensureActive()
+                    val tw = min(safeTile, srcW - x)
+                    val th = min(safeTile, srcH - y)
+                    val tile = Bitmap.createBitmap(src, x, y, tw, th)
+                    val tPixels = IntArray(tw * th)
+                    tile.getPixels(tPixels, 0, tw, 0, 0, tw, th)
+                    tile.recycle()
 
-                try {
-                    var y = 0
-                    while (y < srcH) {
-                        var x = 0
-                        while (x < srcW) {
-                            coroutineContext.ensureActive()
-                            val tw = min(safeTile, srcW - x)
-                            val th = min(safeTile, srcH - y)
-                            val tile = Bitmap.createBitmap(src, x, y, tw, th)
-                            val tPixels = IntArray(tw * th)
-                            tile.getPixels(tPixels, 0, tw, 0, 0, tw, th)
-                            tile.recycle()
+                    val inputData = FloatArray(3 * tw * th)
+                    val plane = tw * th
+                    for (i in 0 until plane) {
+                        val c = tPixels[i]
+                        inputData[i] = ((c shr 16) and 0xFF) / 255f
+                        inputData[plane + i] = ((c shr 8) and 0xFF) / 255f
+                        inputData[plane * 2 + i] = (c and 0xFF) / 255f
+                    }
 
-                            val inputData = FloatArray(3 * tw * th)
-                            val plane = tw * th
-                            for (i in 0 until plane) {
-                                val c = tPixels[i]
-                                inputData[i] = ((c shr 16) and 0xFF) / 255f
-                                inputData[plane + i] = ((c shr 8) and 0xFF) / 255f
-                                inputData[plane * 2 + i] = (c and 0xFF) / 255f
+                    val shape = longArrayOf(1L, 3L, th.toLong(), tw.toLong())
+                    OnnxTensor.createTensor(env, FloatBuffer.wrap(inputData), shape).use { tensor ->
+                        session.run(mapOf(inputName to tensor)).use { result ->
+                            val batch = extractNchwFloat32Batch(result[0].value)
+                            val outH = batch[0][0].size
+                            val outW = batch[0][0][0].size
+                            if (outH <= 0 || outW <= 0) {
+                                throw IllegalStateException("ONNX SR model produced an empty output tile.")
                             }
 
-                            val shape = longArrayOf(1L, 3L, th.toLong(), tw.toLong())
-                            OnnxTensor.createTensor(env, FloatBuffer.wrap(inputData), shape).use { tensor ->
-                                session.run(mapOf(inputName to tensor)).use { result ->
-                                    val batch = extractNchwFloat32Batch(result[0].value)
-                                    val outH = batch[0][0].size
-                                    val outW = batch[0][0][0].size
-                                    if (outH <= 0 || outW <= 0) {
-                                        throw IllegalStateException("ONNX SR model produced an empty output tile.")
-                                    }
+                            if (outBitmap == null) {
+                                scale = (outW / tw).coerceAtLeast(1)
+                                if (outW != tw * scale || outH != th * scale) {
+                                    throw IllegalStateException(
+                                        "Incompatible SR output size ${outW}x${outH} for input tile ${tw}x${th}; expected an integer scale factor."
+                                    )
+                                }
+                                val fullW = srcW * scale
+                                val fullH = srcH * scale
+                                val totalPx = fullW.toLong() * fullH.toLong()
+                                if (totalPx > MAX_OUTPUT_PIXELS_HARD) {
+                                    throw IllegalStateException(
+                                        "Upscaled resolution ${fullW}x${fullH} exceeds 16 MP mobile safety cap."
+                                    )
+                                }
+                                val rt = Runtime.getRuntime()
+                                val availableHeap = (rt.maxMemory() - rt.totalMemory() + rt.freeMemory()).coerceAtLeast(0L)
+                                if (!hasEnoughHeapForTiledSr(fullW, fullH, availableHeap)) {
+                                    throw IllegalStateException(
+                                        "Not enough free heap memory for ${fullW}x${fullH} tiled super-resolution on this device."
+                                    )
+                                }
+                                outBitmap = Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888)
+                                outPixels = IntArray(fullW * fullH)
+                                weights = FloatArray(fullW * fullH)
+                                accR = FloatArray(fullW * fullH)
+                                accG = FloatArray(fullW * fullH)
+                                accB = FloatArray(fullW * fullH)
+                            } else if (outW != tw * scale || outH != th * scale) {
+                                throw IllegalStateException(
+                                    "Inconsistent SR tile scale: got ${outW}x${outH}, expected ${tw * scale}x${th * scale}."
+                                )
+                            }
 
-                                    if (outBitmap == null) {
-                                        scale = (outW / tw).coerceAtLeast(1)
-                                        if (outW != tw * scale || outH != th * scale) {
-                                            throw IllegalStateException(
-                                                "Incompatible SR output size ${outW}x${outH} for input tile ${tw}x${th}; expected an integer scale factor."
-                                            )
-                                        }
-                                        val fullW = srcW * scale
-                                        val fullH = srcH * scale
-                                        val totalPx = fullW.toLong() * fullH.toLong()
-                                        if (totalPx > MAX_OUTPUT_PIXELS_HARD) {
-                                            throw IllegalStateException(
-                                                "Upscaled resolution ${fullW}x${fullH} exceeds 16 MP mobile safety cap."
-                                            )
-                                        }
-                                        val rt = Runtime.getRuntime()
-                                        val availableHeap = (rt.maxMemory() - rt.totalMemory() + rt.freeMemory()).coerceAtLeast(0L)
-                                        if (!hasEnoughHeapForTiledSr(fullW, fullH, availableHeap)) {
-                                            throw IllegalStateException(
-                                                "Not enough free heap memory for ${fullW}x${fullH} tiled super-resolution on this device."
-                                            )
-                                        }
-                                        outBitmap = Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888)
-                                        outPixels = IntArray(fullW * fullH)
-                                        weights = FloatArray(fullW * fullH)
-                                        accR = FloatArray(fullW * fullH)
-                                        accG = FloatArray(fullW * fullH)
-                                        accB = FloatArray(fullW * fullH)
-                                    } else if (outW != tw * scale || outH != th * scale) {
-                                        throw IllegalStateException(
-                                            "Inconsistent SR tile scale: got ${outW}x${outH}, expected ${tw * scale}x${th * scale}."
-                                        )
-                                    }
+                            val fullW = srcW * scale
+                            val scaledOverlap = safeOverlap * scale
+                            val ox = x * scale
+                            val oy = y * scale
+                            val wArr = weights!!
+                            val rArr = accR!!
+                            val gArr = accG!!
+                            val bArr = accB!!
 
-                                    val fullW = srcW * scale
-                                    val scaledOverlap = safeOverlap * scale
-                                    val ox = x * scale
-                                    val oy = y * scale
-                                    val wArr = weights!!
-                                    val rArr = accR!!
-                                    val gArr = accG!!
-                                    val bArr = accB!!
-
-                                    for (ty in 0 until outH) {
-                                        val wy = if (ty < scaledOverlap && y > 0) (ty + 1f) / (scaledOverlap + 1f)
-                                        else if (ty >= outH - scaledOverlap && y + th < srcH) (outH - ty).toFloat() / (scaledOverlap + 1f)
-                                        else 1f
-                                        val dy = oy + ty
-                                        for (tx in 0 until outW) {
-                                            val wx = if (tx < scaledOverlap && x > 0) (tx + 1f) / (scaledOverlap + 1f)
-                                            else if (tx >= outW - scaledOverlap && x + tw < srcW) (outW - tx).toFloat() / (scaledOverlap + 1f)
-                                            else 1f
-                                            val w = (wx * wy).coerceAtLeast(0.01f)
-                                            val idx = dy * fullW + (ox + tx)
-                                            if (idx in wArr.indices) {
-                                                rArr[idx] += batch[0][0][ty][tx].coerceIn(0f, 1f) * w
-                                                gArr[idx] += batch[0][1][ty][tx].coerceIn(0f, 1f) * w
-                                                bArr[idx] += batch[0][2][ty][tx].coerceIn(0f, 1f) * w
-                                                wArr[idx] += w
-                                            }
-                                        }
+                            for (ty in 0 until outH) {
+                                val wy = if (ty < scaledOverlap && y > 0) (ty + 1f) / (scaledOverlap + 1f)
+                                else if (ty >= outH - scaledOverlap && y + th < srcH) (outH - ty).toFloat() / (scaledOverlap + 1f)
+                                else 1f
+                                val dy = oy + ty
+                                for (tx in 0 until outW) {
+                                    val wx = if (tx < scaledOverlap && x > 0) (tx + 1f) / (scaledOverlap + 1f)
+                                    else if (tx >= outW - scaledOverlap && x + tw < srcW) (outW - tx).toFloat() / (scaledOverlap + 1f)
+                                    else 1f
+                                    val w = (wx * wy).coerceAtLeast(0.01f)
+                                    val idx = dy * fullW + (ox + tx)
+                                    if (idx in wArr.indices) {
+                                        rArr[idx] += batch[0][0][ty][tx].coerceIn(0f, 1f) * w
+                                        gArr[idx] += batch[0][1][ty][tx].coerceIn(0f, 1f) * w
+                                        bArr[idx] += batch[0][2][ty][tx].coerceIn(0f, 1f) * w
+                                        wArr[idx] += w
                                     }
                                 }
                             }
-                            x += step
                         }
-                        y += step
                     }
-
-                    val finalBmp = outBitmap ?: throw IllegalStateException("ONNX Super-Resolution produced zero output tiles.")
-                    val finalPx = outPixels!!
-                    val wArr = weights!!
-                    val rArr = accR!!
-                    val gArr = accG!!
-                    val bArr = accB!!
-                    for (i in finalPx.indices) {
-                        val w = wArr[i].coerceAtLeast(1e-4f)
-                        val r = ((rArr[i] / w) * 255f).roundToInt().coerceIn(0, 255)
-                        val g = ((gArr[i] / w) * 255f).roundToInt().coerceIn(0, 255)
-                        val b = ((bArr[i] / w) * 255f).roundToInt().coerceIn(0, 255)
-                        finalPx[i] = Color.argb(255, r, g, b)
-                    }
-                    finalBmp.setPixels(finalPx, 0, finalBmp.width, 0, 0, finalBmp.width, finalBmp.height)
-                    finalBmp
-                } catch (e: Throwable) {
-                    runCatching { outBitmap?.recycle() }
-                    throw e
                 }
             }
+
+            val finalBmp = outBitmap ?: throw IllegalStateException("ONNX Super-Resolution produced zero output tiles.")
+            val finalPx = outPixels!!
+            val wArr = weights!!
+            val rArr = accR!!
+            val gArr = accG!!
+            val bArr = accB!!
+            for (i in finalPx.indices) {
+                val w = wArr[i].coerceAtLeast(1e-4f)
+                val r = ((rArr[i] / w) * 255f).roundToInt().coerceIn(0, 255)
+                val g = ((gArr[i] / w) * 255f).roundToInt().coerceIn(0, 255)
+                val b = ((bArr[i] / w) * 255f).roundToInt().coerceIn(0, 255)
+                finalPx[i] = Color.argb(255, r, g, b)
+            }
+            finalBmp.setPixels(finalPx, 0, finalBmp.width, 0, 0, finalBmp.width, finalBmp.height)
+            finalBmp
+        } catch (e: Throwable) {
+            runCatching { outBitmap?.recycle() }
+            throw e
         }
+    }
+
+    private fun buildTileStarts(length: Int, tileSize: Int, step: Int): List<Int> {
+        if (length <= tileSize) return listOf(0)
+        val starts = mutableListOf<Int>()
+        var pos = 0
+        while (pos + tileSize < length) {
+            starts.add(pos)
+            pos += step
+        }
+        val lastStart = (length - tileSize).coerceAtLeast(0)
+        if (starts.lastOrNull() != lastStart) {
+            starts.add(lastStart)
+        }
+        return starts
     }
 
     @Suppress("UNCHECKED_CAST")

@@ -467,14 +467,23 @@ object ColorAndAudioMath {
      * without losing any visual, text, timeline, speed, aspect-ratio, or audio DSP edits.
      */
     fun canUseLosslessRemux(plan: EditPlan, durationMs: Long): Boolean {
-        val hasMultiSeg = plan.segments.count { it.enabled } > 1 ||
+        val enabledSegments = plan.segments.filter { it.enabled && it.endMs > it.startMs }
+        val expectedTrimEnd = if (plan.trimEndMs > plan.trimStartMs) plan.trimEndMs else durationMs
+        val singleSegChanged = enabledSegments.size == 1 && (
+            abs(enabledSegments[0].startMs - plan.trimStartMs) > 20L ||
+                abs(enabledSegments[0].endMs - expectedTrimEnd) > 20L
+            )
+        val hasMultiSeg = enabledSegments.size > 1 ||
+            singleSegChanged ||
             plan.segments.any { it.enabled && (abs(it.speedFactor - 1f) > 0.01f) } ||
             plan.segments.any { !it.enabled }
         val hasColor = !plan.colorGrade.isIdentity() ||
             plan.exposureOffset != 0f || abs(plan.contrastFactor - 1f) > 0.005f ||
             abs(plan.saturationFactor - 1f) > 0.005f || plan.warmthOffset != 0f || plan.sharpenAmount > 0.005f
         val hasText = plan.textLayers.any { it.text.isNotBlank() } || plan.textOverlay.isNotBlank()
-        val hasAudioDsp = plan.audioConfig.requiresAudioProcessing() || abs(plan.audioGainDb) > 0.1f
+        val hasAudioDsp = plan.audioConfig.requiresAudioProcessing() ||
+            !plan.audioConfig.preserveOriginalAudio ||
+            abs(plan.audioGainDb) > 0.1f
         val hasScalingOrFps = plan.exportSettings.resolution != ResolutionPreset.ORIGINAL ||
             plan.exportSettings.aspectRatio != AspectRatioPreset.ORIGINAL ||
             plan.exportSettings.fps != com.example.domain.FpsPreset.ORIGINAL ||

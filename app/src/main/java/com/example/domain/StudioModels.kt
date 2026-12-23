@@ -476,13 +476,13 @@ object WeightedScoringEngine {
         var weightedSum = 0.0
         var totalActiveWeight = 0.0
         for (cat in scores) {
-            if (!cat.applicable || cat.score == null) continue
+            if (!cat.applicable || cat.score == null || !cat.score.isFinite()) continue
             val w = customWeights[cat.key] ?: cat.weightPercent
-            if (w <= 0.0) continue
+            if (!w.isFinite() || w <= 0.0) continue
             weightedSum += cat.score.coerceIn(0.0, 10.0) * w
             totalActiveWeight += w
         }
-        if (totalActiveWeight <= 0.0) return 0.0
+        if (totalActiveWeight <= 0.0 || !weightedSum.isFinite()) return 0.0
         return ((weightedSum / totalActiveWeight) * 100.0).roundToInt() / 100.0
     }
 

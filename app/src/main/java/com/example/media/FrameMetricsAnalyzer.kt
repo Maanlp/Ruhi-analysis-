@@ -233,10 +233,10 @@ object FrameMetricsAnalyzer {
         val out = IntArray(gridSize * gridSize)
         for (gy in 0 until gridSize) {
             val sy = ((gy + 0.5f) * h / gridSize).toInt().coerceIn(0, h - 1)
-            val cy = (sy / 2).coerceIn(0, (h / 2) - 1)
+            val cy = (sy / 2).coerceIn(0, ((h / 2) - 1).coerceAtLeast(0))
             for (gx in 0 until gridSize) {
                 val sx = ((gx + 0.5f) * w / gridSize).toInt().coerceIn(0, w - 1)
-                val cx = (sx / 2).coerceIn(0, (w / 2) - 1)
+                val cx = (sx / 2).coerceIn(0, ((w / 2) - 1).coerceAtLeast(0))
 
                 val yIdx = sy * yRowStride + sx * yPixStride
                 val uIdx = cy * uRowStride + cx * uPixStride
@@ -378,7 +378,7 @@ object FrameMetricsAnalyzer {
         var sumBlock = 0.0
         var sumWarmth = 0.0
         var minLuma = Float.MAX_VALUE
-        var maxLuma = Float.MIN_VALUE
+        var maxLuma = Float.NEGATIVE_INFINITY
 
         val markers = mutableListOf<FrameDefectMarker>()
 

@@ -244,6 +244,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     Log.w(TAG, "Metadata extraction failed for $name", e)
                     null
                 }
+                cancelAnalysis()
+                cancelExport()
+                cancelEnhancement()
                 _uiState.update {
                     it.copy(
                         activeProjectId = null,
@@ -258,6 +261,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         activeReport = null,
                         latestExport = null,
                         latestComparison = null,
+                        latestEnhancement = null,
                         pipeline = PipelineProgress(),
                         editPlan = EditPlan(
                             trimStartMs = 0L,
@@ -436,10 +440,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 completed.add(AnalysisStage.REFERENCES)
 
-                // Stages 5..12: Audio & References already done; verify Firebase before Gemini multimodal call
-                ensureFirebaseReady()
-                setStage(AnalysisStage.VISUAL_QUALITY, "Running multimodal inspection (${geminiBitmaps.size} frames)...")
                 val report = try {
+                    ensureFirebaseReady()
+                    setStage(AnalysisStage.VISUAL_QUALITY, "Running multimodal inspection (${geminiBitmaps.size} frames)...")
                     gemini.analyzeVideo(
                         projectId = projectId,
                         metadata = metaWithCv,
@@ -521,11 +524,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             } catch (e: CancellationException) {
-                _uiState.update {
-                    it.copy(
-                        pipeline = PipelineProgress(isRunning = false, completedStages = completed, statusDetail = "Cancelled"),
-                        infoMessage = "Analysis cancelled."
-                    )
+                if (activeAnalysisJob == null || activeAnalysisJob === coroutineContext[Job]) {
+                    _uiState.update {
+                        it.copy(
+                            pipeline = PipelineProgress(isRunning = false, completedStages = completed, statusDetail = "Cancelled"),
+                            infoMessage = "Analysis cancelled."
+                        )
+                    }
                 }
                 throw e
             } catch (e: Exception) {
@@ -627,9 +632,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
-                ensureFirebaseReady()
-                setStage(AnalysisStage.VISUAL_QUALITY, "Retrying multimodal inspection (${geminiBitmaps.size} preserved frames)...")
                 val report = try {
+                    ensureFirebaseReady()
+                    setStage(AnalysisStage.VISUAL_QUALITY, "Retrying multimodal inspection (${geminiBitmaps.size} preserved frames)...")
                     gemini.analyzeVideo(
                         projectId = projectId,
                         metadata = meta,
@@ -711,16 +716,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             } catch (e: CancellationException) {
-                _uiState.update {
-                    it.copy(
-                        pipeline = PipelineProgress(
-                            isRunning = false,
-                            completedStages = completed,
-                            localResultsPreserved = true,
-                            statusDetail = "Retry cancelled. Local results preserved."
-                        ),
-                        infoMessage = "Retry cancelled."
-                    )
+                if (activeAnalysisJob == null || activeAnalysisJob === coroutineContext[Job]) {
+                    _uiState.update {
+                        it.copy(
+                            pipeline = PipelineProgress(
+                                isRunning = false,
+                                completedStages = completed,
+                                localResultsPreserved = true,
+                                statusDetail = "Retry cancelled. Local results preserved."
+                            ),
+                            infoMessage = "Retry cancelled."
+                        )
+                    }
                 }
                 throw e
             } catch (e: Exception) {
@@ -1019,14 +1026,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
             } catch (e: CancellationException) {
-                _uiState.update {
-                    it.copy(
-                        isExporting = false,
-                        isVerifyingExport = false,
-                        exportProgressText = "",
-                        exportProgressFraction = null,
-                        infoMessage = "Export cancelled. Partial output deleted."
-                    )
+                if (exportJob == null || exportJob === coroutineContext[Job]) {
+                    _uiState.update {
+                        it.copy(
+                            isExporting = false,
+                            isVerifyingExport = false,
+                            exportProgressText = "",
+                            exportProgressFraction = null,
+                            infoMessage = "Export cancelled. Partial output deleted."
+                        )
+                    }
                 }
                 throw e
             }
@@ -1154,13 +1163,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
             } catch (e: CancellationException) {
-                _uiState.update {
-                    it.copy(
-                        isEnhancing = false,
-                        enhanceProgressText = "",
-                        enhanceProgressFraction = null,
-                        infoMessage = "Enhancement cancelled. Temporary files deleted."
-                    )
+                if (enhanceJob == null || enhanceJob === coroutineContext[Job]) {
+                    _uiState.update {
+                        it.copy(
+                            isEnhancing = false,
+                            enhanceProgressText = "",
+                            enhanceProgressFraction = null,
+                            infoMessage = "Enhancement cancelled. Temporary files deleted."
+                        )
+                    }
                 }
                 throw e
             }
@@ -1302,6 +1313,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 _uiState.update { it.copy(isGeneratingPrompt = false, promptStudioOutput = output) }
             } catch (e: CancellationException) {
+                _uiState.update { it.copy(isGeneratingPrompt = false) }
                 throw e
             } catch (e: Exception) {
                 _uiState.update { it.copy(isGeneratingPrompt = false, errorMessage = formatAiError(e)) }
@@ -1339,6 +1351,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun clearAllLocalData() {
+        cancelAnalysis()
+        cancelExport()
+        cancelEnhancement()
         viewModelScope.launch(Dispatchers.IO) {
             repository.clearProjects()
             repository.clearReferences()
@@ -1346,7 +1361,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             runCatching { File(appContext.filesDir, "refs").deleteRecursively() }
             runCatching { File(appContext.cacheDir, "frames").deleteRecursively() }
             runCatching { File(appContext.cacheDir, "exports").deleteRecursively() }
-            _uiState.update { StudioUiState(infoMessage = "All local projects, references, and cached media cleared.") }
+            _uiState.update { old ->
+                StudioUiState(
+                    encoderCapabilities = old.encoderCapabilities,
+                    deviceProfile = old.deviceProfile,
+                    modelStatuses = old.modelStatuses,
+                    infoMessage = "All local projects, references, and cached media cleared."
+                )
+            }
         }
     }
 

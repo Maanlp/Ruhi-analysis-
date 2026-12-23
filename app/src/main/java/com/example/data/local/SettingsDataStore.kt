@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.domain.AnalysisMode
@@ -12,8 +13,10 @@ import com.example.domain.QualityCategory
 import com.example.domain.ReportLanguage
 import com.example.domain.WeightedScoringEngine
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import org.json.JSONObject
+import java.io.IOException
 
 private val Context.studioDataStore by preferencesDataStore(name = "ruhi_noir_settings")
 
@@ -40,7 +43,11 @@ class SettingsRepository(private val context: Context) {
         val WEIGHTS_JSON = stringPreferencesKey("custom_weights_json")
     }
 
-    val settings: Flow<StudioSettings> = context.studioDataStore.data.map { prefs ->
+    val settings: Flow<StudioSettings> = context.studioDataStore.data
+        .catch { err ->
+            if (err is IOException) emit(emptyPreferences()) else throw err
+        }
+        .map { prefs ->
         val lang = prefs[Keys.LANGUAGE]?.let { code ->
             ReportLanguage.entries.firstOrNull { it.code == code }
         } ?: ReportLanguage.ROMAN_HINGLISH
@@ -89,9 +96,11 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.PRESET] = updated.processingPreset.name
             prefs[Keys.RUHI_NOIR] = updated.ruhiNoirMode
             prefs[Keys.AFFILIATE] = updated.affiliateMode
-            prefs[Keys.MIN_SCORE] = updated.minAcceptableScore.coerceIn(5.0, 10.0)
+            prefs[Keys.MIN_SCORE] = updated.minAcceptableScore.takeIf { it.isFinite() }?.coerceIn(5.0, 10.0) ?: 9.5
             val obj = JSONObject()
-            updated.customWeights.forEach { (k, v) -> obj.put(k, v) }
+            updated.customWeights.forEach { (k, v) ->
+                if (v.isFinite()) obj.put(k, v.coerceIn(0.0, 60.0))
+            }
             prefs[Keys.WEIGHTS_JSON] = obj.toString()
         }
     }
@@ -107,7 +116,10 @@ class SettingsRepository(private val context: Context) {
             val obj = JSONObject(json)
             QualityCategory.entries.forEach { cat ->
                 if (obj.has(cat.key)) {
-                    defaults[cat.key] = obj.optDouble(cat.key, cat.defaultWeight).coerceIn(0.0, 60.0)
+                    val parsed = obj.optDouble(cat.key, cat.defaultWeight)
+                    if (parsed.isFinite()) {
+                        defaults[cat.key] = parsed.coerceIn(0.0, 60.0)
+                    }
                 }
             }
             defaults

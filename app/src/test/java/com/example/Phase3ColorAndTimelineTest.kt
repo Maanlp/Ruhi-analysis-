@@ -246,5 +246,12 @@ class Phase3ColorAndTimelineTest {
         assertFalse(ColorAndAudioMath.canUseLosslessRemux(clean.copy(textLayers = listOf(TextOverlayLayer(text = "Hook"))), 5000L))
         assertFalse(ColorAndAudioMath.canUseLosslessRemux(clean.copy(audioConfig = AudioEditConfig(fadeInMs = 500L)), 5000L))
         assertFalse(ColorAndAudioMath.canUseLosslessRemux(clean.copy(exportSettings = clean.exportSettings.copy(aspectRatio = AspectRatioPreset.PORTRAIT_9_16)), 5000L))
+        assertFalse(ColorAndAudioMath.canUseLosslessRemux(clean.copy(audioConfig = AudioEditConfig(preserveOriginalAudio = false)), 5000L))
+        assertFalse(
+            ColorAndAudioMath.canUseLosslessRemux(
+                clean.copy(segments = listOf(TimelineSegmentEdit(startMs = 500L, endMs = 5000L, label = "Trimmed"))),
+                5000L
+            )
+        )
     }
 }

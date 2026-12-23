@@ -79,6 +79,10 @@ jobs:
           unzip -q /tmp/gradle-9.3.1.zip -d /tmp
           /tmp/gradle-9.3.1/bin/gradle --version
 
+      - name: Run unit & Robolectric tests
+        run: |
+          /tmp/gradle-9.3.1/bin/gradle :app:testDebugUnitTest --no-daemon --stacktrace
+
       - name: Restore and validate google-services.json
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
@@ -216,11 +220,18 @@ jobs:
             exit 1
           fi
 
-          CERT_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_FILE")"
-          echo "$CERT_OUT" | grep -E "Verifies|Verified using|Signer #1 certificate (SHA-256|SHA-1|DN)" || true
+          CERT_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_FILE" 2>&1)"
+          echo "$CERT_OUT" | grep -iE "Verifies|Verified using|Signer|SHA-256|SHA-1|DN" || true
 
-          SHA256="$(echo "$CERT_OUT" | grep -m1 'Signer #1 certificate SHA-256 digest:' | awk -F': ' '{print $2}' | tr 'a-f' 'A-F' | sed 's/../&:/g;s/:$//')"
-          SHA1="$(echo "$CERT_OUT" | grep -m1 'Signer #1 certificate SHA-1 digest:' | awk -F': ' '{print $2}' | tr 'a-f' 'A-F' | sed 's/../&:/g;s/:$//')"
+          SHA256="$(printf '%s\n' "$CERT_OUT" | grep -iEm1 'SHA-256 digest:' | awk -F':' '{print $NF}' | tr -d '[:space:]' | tr 'a-f' 'A-F' | sed 's/../&:/g;s/:$//' || true)"
+          SHA1="$(printf '%s\n' "$CERT_OUT" | grep -iEm1 'SHA-1 digest:' | awk -F':' '{print $NF}' | tr -d '[:space:]' | tr 'a-f' 'A-F' | sed 's/../&:/g;s/:$//' || true)"
+
+          if [ -z "$SHA256" ]; then
+            echo "::warning::apksigner output did not match SHA-256 digest pattern; trying keytool fallback."
+            KC_OUT="$(keytool -printcert -jarfile "$APK_FILE" 2>&1 || true)"
+            SHA256="$(printf '%s\n' "$KC_OUT" | grep -iEm1 'SHA256:' | sed -E 's/.*SHA256:[[:space:]]*//' | tr -d '[:space:]' | tr 'a-f' 'A-F' || true)"
+            SHA1="${SHA1:-$(printf '%s\n' "$KC_OUT" | grep -iEm1 'SHA1:' | sed -E 's/.*SHA1:[[:space:]]*//' | tr -d '[:space:]' | tr 'a-f' 'A-F' || true)}"
+          fi
 
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
           echo "sha1=$SHA1" >> "$GITHUB_OUTPUT"

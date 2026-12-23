@@ -221,8 +221,10 @@ object MotionAwareFrameInterpolator {
 
         try {
             retriever.setDataSource(context, sourceUri)
-            val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 720
-            val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1280
+            val rawW = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0)
+                .takeIf { it > 0 } ?: 720
+            val rawH = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0)
+                .takeIf { it > 0 } ?: 1280
             val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
             val effW = if (rot == 90 || rot == 270) rawH else rawW
             val effH = if (rot == 90 || rot == 270) rawW else rawH
@@ -256,9 +258,10 @@ object MotionAwareFrameInterpolator {
             var videoTrackIdx = -1
             val bufInfo = MediaCodec.BufferInfo()
 
-            val totalSrcFrames = ((safeDurMs / 1000.0) * safeSrcFps).roundToInt().coerceIn(2, 900)
+            val safeDurUs = safeDurMs * 1000L
             val srcStepUs = (1_000_000.0 / safeSrcFps).toLong().coerceAtLeast(1L)
             val outStepUs = (1_000_000.0 / safeTargetFps).toLong().coerceAtLeast(1L)
+            val totalOutFrames = ((safeDurMs / 1000.0) * safeTargetFps).roundToInt().coerceIn(2, 1800)
 
             val prevPx = IntArray(w * h)
             val nextPx = IntArray(w * h)
@@ -275,10 +278,13 @@ object MotionAwareFrameInterpolator {
 
             fun drainEncoder(endOfStream: Boolean) {
                 if (endOfStream) enc.signalEndOfInputStream()
+                var eosRetries = 0
                 while (true) {
                     val outIdx = enc.dequeueOutputBuffer(bufInfo, if (endOfStream) 10_000L else 0L)
                     if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         if (!endOfStream) break
+                        eosRetries++
+                        if (eosRetries >= 300) break
                     } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         if (!muxerStarted) {
                             videoTrackIdx = mx.addTrack(enc.outputFormat)
@@ -286,6 +292,7 @@ object MotionAwareFrameInterpolator {
                             muxerStarted = true
                         }
                     } else if (outIdx >= 0) {
+                        eosRetries = 0
                         val encBuf = enc.getOutputBuffer(outIdx)
                         if (encBuf != null && bufInfo.size > 0 && muxerStarted) {
                             bufInfo.presentationTimeUs = muxedFrameCount * outStepUs
@@ -328,38 +335,66 @@ object MotionAwareFrameInterpolator {
             if (!readScaledFrameAt(0L, prevPx)) {
                 throw IllegalStateException("Could not decode initial frame for interpolation.")
             }
+            var cachedPrevSrcIdx = 0
+            var cachedNextSrcIdx = -1
+            var hasNext = false
             drawPixelsToSurface(prevPx)
 
-            val subSteps = ratio.roundToInt().coerceIn(2, 4)
-            for (srcIdx in 1 until totalSrcFrames) {
+            for (outIdx in 1 until totalOutFrames) {
                 coroutineContext.ensureActive()
-                val tUs = (srcIdx * srcStepUs).coerceAtMost(safeDurMs * 1000L)
-                if (!readScaledFrameAt(tUs, nextPx)) continue
+                val outTimeUs = (outIdx * outStepUs).coerceAtMost(safeDurUs)
+                val exactSrcPos = outTimeUs.toDouble() / srcStepUs.toDouble()
+                val srcA = exactSrcPos.toInt().coerceAtLeast(0)
+                val frac = (exactSrcPos - srcA).toFloat().coerceIn(0f, 1f)
+                val srcB = srcA + 1
 
-                for (s in 1 until subSteps) {
-                    val frac = s.toFloat() / subSteps.toFloat()
-                    val synth = synthesizeIntermediateFrame(
-                        prevPx = prevPx,
-                        nextPx = nextPx,
-                        width = w,
-                        height = h,
-                        t = frac,
-                        blockSize = 12,
-                        searchRadius = performanceMode.blockSearchRadius
-                    )
-                    if (synth.isSceneCutCopy) sceneCuts++
-                    highMotionTotal += synth.highMotionFallbackCount
-                    confSum += synth.confidence
-                    confCount++
-                    synthCount++
-                    drawPixelsToSurface(synth.pixels)
+                // Advance cached bracket [srcA, srcB] only when output timestamp crosses a source frame
+                if (srcA != cachedPrevSrcIdx) {
+                    if (srcA == cachedNextSrcIdx && hasNext) {
+                        System.arraycopy(nextPx, 0, prevPx, 0, prevPx.size)
+                        cachedPrevSrcIdx = cachedNextSrcIdx
+                        cachedNextSrcIdx = -1
+                        hasNext = false
+                    } else if (readScaledFrameAt((srcA * srcStepUs).coerceAtMost(safeDurUs), prevPx)) {
+                        cachedPrevSrcIdx = srcA
+                        cachedNextSrcIdx = -1
+                        hasNext = false
+                    }
                 }
-                drawPixelsToSurface(nextPx)
-                System.arraycopy(nextPx, 0, prevPx, 0, prevPx.size)
 
-                if (srcIdx % 4 == 0 || srcIdx == totalSrcFrames - 1) {
-                    val prog = srcIdx.toFloat() / (totalSrcFrames - 1).coerceAtLeast(1)
-                    onProgress("Synthesizing intermediate frames ($srcIdx/$totalSrcFrames)...", prog)
+                if (frac < 0.04f) {
+                    drawPixelsToSurface(prevPx)
+                } else {
+                    if (cachedNextSrcIdx != srcB) {
+                        hasNext = readScaledFrameAt((srcB * srcStepUs).coerceAtMost(safeDurUs), nextPx)
+                        cachedNextSrcIdx = srcB
+                    }
+                    if (!hasNext) {
+                        drawPixelsToSurface(prevPx)
+                    } else if (frac > 0.96f) {
+                        drawPixelsToSurface(nextPx)
+                    } else {
+                        val synth = synthesizeIntermediateFrame(
+                            prevPx = prevPx,
+                            nextPx = nextPx,
+                            width = w,
+                            height = h,
+                            t = frac,
+                            blockSize = 12,
+                            searchRadius = performanceMode.blockSearchRadius
+                        )
+                        if (synth.isSceneCutCopy) sceneCuts++
+                        highMotionTotal += synth.highMotionFallbackCount
+                        confSum += synth.confidence
+                        confCount++
+                        synthCount++
+                        drawPixelsToSurface(synth.pixels)
+                    }
+                }
+
+                if (outIdx % 6 == 0 || outIdx == totalOutFrames - 1) {
+                    val prog = outIdx.toFloat() / (totalOutFrames - 1).coerceAtLeast(1)
+                    onProgress("Synthesizing intermediate frames ($outIdx/$totalOutFrames)...", prog)
                 }
             }
 
@@ -388,7 +423,7 @@ object MotionAwareFrameInterpolator {
                 InterpolationReport(
                     sourceFps = safeSrcFps,
                     targetFps = safeTargetFps,
-                    sourceFrameCount = totalSrcFrames,
+                    sourceFrameCount = ((safeDurMs / 1000.0) * safeSrcFps).roundToInt().coerceAtLeast(1),
                     outputFrameCount = frameOutIdx,
                     synthesizedFrameCount = synthCount,
                     sceneCutGuardsTriggered = sceneCuts,

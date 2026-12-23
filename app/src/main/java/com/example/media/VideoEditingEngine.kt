@@ -154,8 +154,8 @@ class VideoEditingEngine(private val context: Context) {
     ): Result<ExportResult> {
         val srcDurationMs = sourceMeta?.durationMs ?: 0L
         val (estW, estH) = ColorAndAudioMath.computeOutputDimensions(
-            sourceMeta?.width ?: 1080,
-            sourceMeta?.height ?: 1920,
+            sourceMeta?.effectiveWidth ?: 1080,
+            sourceMeta?.effectiveHeight ?: 1920,
             editPlan.exportSettings
         )
         val estFps = editPlan.exportSettings.fps.targetFps.takeIf { it > 0 }
@@ -208,8 +208,8 @@ class VideoEditingEngine(private val context: Context) {
         return try {
             onProgress("Preparing Media3 GPU & audio pipeline...", 0.02f)
 
-            val srcW = sourceMeta?.width ?: 1080
-            val srcH = sourceMeta?.height ?: 1920
+            val srcW = sourceMeta?.effectiveWidth ?: 1080
+            val srcH = sourceMeta?.effectiveHeight ?: 1920
             val srcDurationMs = (sourceMeta?.durationMs ?: 0L).coerceAtLeast(100L)
             val effectiveSettings = editPlan.exportSettings.copy(
                 rotationDegrees = if (editPlan.exportSettings.rotationDegrees != 0) editPlan.exportSettings.rotationDegrees else editPlan.rotationDegrees
@@ -251,15 +251,8 @@ class VideoEditingEngine(private val context: Context) {
                 videoEffects.add(ColorGradeGlEffect(activeGrade))
             }
 
-            // Real Canvas-rendered timed multi-layer text overlay burn-in
+            // Real Canvas-rendered timed multi-layer text overlay burn-in (instantiated per segment to prevent shared bitmap release)
             val activeTextLayers = editPlan.textLayers.filter { it.text.isNotBlank() }
-            if (activeTextLayers.isNotEmpty()) {
-                videoEffects.add(
-                    OverlayEffect(
-                        listOf<androidx.media3.effect.TextureOverlay>(TextLayerBitmapOverlay(activeTextLayers, targetW, targetH))
-                    )
-                )
-            }
 
             // Determine active timeline segments (supports multi-segment cut, join, reorder, speed)
             val rawSegments = editPlan.segments.filter { it.enabled && it.endMs > it.startMs }
@@ -288,13 +281,15 @@ class VideoEditingEngine(private val context: Context) {
             } else {
                 1f
             }
-            val origAudioProcessors = mutableListOf<AudioProcessor>()
             val needsOrigAudioDsp = audioCfg.requiresAudioProcessing() && !audioCfg.silentExport
-            if (needsOrigAudioDsp) {
-                origAudioProcessors.add(RuhiAudioProcessor(audioCfg, expectedOutputMs, normGain))
-            }
 
+            var timelineCursorMs = 0L
             val videoItems = segments.map { seg ->
+                val safeSpeed = seg.speedFactor.coerceIn(0.5f, 2.0f)
+                val segOutMs = ((seg.endMs - seg.startMs).coerceAtLeast(50L) / safeSpeed).toLong()
+                val segOffsetMs = timelineCursorMs
+                timelineCursorMs += segOutMs
+
                 val clipBuilder = MediaItem.ClippingConfiguration.Builder()
                     .setStartPositionMs(seg.startMs.coerceAtLeast(0L))
                     .setEndPositionMs(seg.endMs.coerceAtLeast(seg.startMs + 50L))
@@ -305,12 +300,35 @@ class VideoEditingEngine(private val context: Context) {
 
                 val segVideoEffects = mutableListOf<Effect>().apply {
                     addAll(videoEffects)
+                    if (activeTextLayers.isNotEmpty()) {
+                        val segLayers = activeTextLayers.mapNotNull { layer ->
+                            val relStart = (layer.startMs - segOffsetMs).coerceAtLeast(0L)
+                            val relEnd = if (layer.endMs > 0L) (layer.endMs - segOffsetMs) else segOutMs
+                            if (relEnd <= 0L || relStart >= segOutMs) {
+                                null
+                            } else {
+                                layer.copy(
+                                    startMs = relStart,
+                                    endMs = relEnd.coerceAtMost(segOutMs)
+                                )
+                            }
+                        }
+                        if (segLayers.isNotEmpty()) {
+                            add(
+                                OverlayEffect(
+                                    listOf<androidx.media3.effect.TextureOverlay>(
+                                        TextLayerBitmapOverlay(segLayers, targetW, targetH)
+                                    )
+                                )
+                            )
+                        }
+                    }
                     if (abs(seg.speedFactor - 1f) > 0.01f) {
-                        add(SpeedChangeEffect(seg.speedFactor.coerceIn(0.5f, 2.0f)))
+                        add(SpeedChangeEffect(safeSpeed))
                     }
                 }
-                val segAudioProcessors = if (origAudioProcessors.isNotEmpty()) {
-                    listOf(RuhiAudioProcessor(audioCfg, ((seg.endMs - seg.startMs) / seg.speedFactor.coerceIn(0.5f, 2f)).toLong(), normGain))
+                val segAudioProcessors = if (needsOrigAudioDsp) {
+                    listOf(RuhiAudioProcessor(audioCfg, segOutMs, normGain))
                 } else {
                     emptyList()
                 }
@@ -378,12 +396,14 @@ class VideoEditingEngine(private val context: Context) {
             // Run Media3 Transformer strictly on Main Looper with REAL progress polling + cancellation
             withContext(Dispatchers.Main) {
                 suspendCancellableCoroutine<Unit> { cont ->
+                    var poller: kotlinx.coroutines.Job? = null
                     val transformer = Transformer.Builder(context)
                         .setVideoMimeType(targetMime)
                         .setAudioMimeType(MimeTypes.AUDIO_AAC)
                         .setEncoderFactory(encoderFactory)
                         .addListener(object : Transformer.Listener {
                             override fun onCompleted(composition: Composition, exportResult: M3ExportResult) {
+                                poller?.cancel()
                                 if (cont.isActive) cont.resume(Unit)
                             }
 
@@ -392,6 +412,7 @@ class VideoEditingEngine(private val context: Context) {
                                 exportResult: M3ExportResult,
                                 exportException: ExportException
                             ) {
+                                poller?.cancel()
                                 if (cont.isActive) {
                                     cont.resumeWithException(
                                         IllegalStateException(
@@ -405,7 +426,7 @@ class VideoEditingEngine(private val context: Context) {
                         .build()
 
                     val progressHolder = ProgressHolder()
-                    val poller = kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch {
+                    poller = kotlinx.coroutines.CoroutineScope(Dispatchers.Main).launch {
                         while (isActive && cont.isActive) {
                             val state = runCatching { transformer.getProgress(progressHolder) }.getOrDefault(Transformer.PROGRESS_STATE_NOT_STARTED)
                             if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
@@ -419,14 +440,14 @@ class VideoEditingEngine(private val context: Context) {
                     }
 
                     cont.invokeOnCancellation {
-                        poller.cancel()
+                        poller?.cancel()
                         runCatching { transformer.cancel() }
                     }
 
                     runCatching {
                         transformer.start(composition, outFile.absolutePath)
                     }.onFailure { err ->
-                        poller.cancel()
+                        poller?.cancel()
                         if (cont.isActive) cont.resumeWithException(err)
                     }
                 }
@@ -688,13 +709,16 @@ class VideoEditingEngine(private val context: Context) {
                 } finally {
                     runCatching { metaRet.release() }
                 }
-                muxer.setOrientationHint((sourceRotation + rotationHint) % 360)
+                muxer.setOrientationHint(((sourceRotation + rotationHint) % 360 + 360) % 360)
 
                 for (i in 0 until trackCount) {
                     val format = extractor.getTrackFormat(i)
                     val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
                     val isVideo = mime.startsWith("video/") && videoSrcTrack == -1
-                    val isAudio = mime.startsWith("audio/") && !editPlan.muteAudio && !editPlan.audioConfig.silentExport
+                    val isAudio = mime.startsWith("audio/") &&
+                        !editPlan.muteAudio &&
+                        !editPlan.audioConfig.silentExport &&
+                        editPlan.audioConfig.preserveOriginalAudio
                     if (isVideo || isAudio) {
                         if (isVideo) videoSrcTrack = i
                         extractor.selectTrack(i)

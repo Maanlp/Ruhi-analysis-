@@ -58,7 +58,7 @@ object AiErrorClassifier {
     )
 
     private val MODEL_UNAVAILABLE_INDICATORS = listOf(
-        "model not found", "models/", "not supported for generatecontent",
+        "model not found", "not supported for generatecontent",
         "unsupported model", "is not found", "deprecated", "404"
     )
 
@@ -75,7 +75,8 @@ object AiErrorClassifier {
     )
 
     private val TRANSIENT_SERVER_INDICATORS = listOf(
-        "unavailable", "overloaded", "high demand", "deadline exceeded", "503", "504"
+        "unavailable", "overloaded", "high demand", "deadline exceeded",
+        "internal", "500", "502", "503", "504"
     )
 
     private val NETWORK_INDICATORS = listOf(
@@ -195,13 +196,6 @@ object AiErrorClassifier {
                 isTransient = false
             )
 
-            MODEL_UNAVAILABLE_INDICATORS.any { it in lower } -> ClassifiedAiError(
-                category = AiFailureCategory.MODEL_UNAVAILABLE,
-                userMessage = "Configured Gemini model is unavailable for this project right now. Try switching presets or verify model access.",
-                sanitizedDetail = safe,
-                isTransient = false
-            )
-
             QUOTA_INDICATORS.any { it in lower } -> ClassifiedAiError(
                 category = AiFailureCategory.QUOTA,
                 userMessage = "AI quota or rate limit reached (HTTP 429). Wait a moment or try the Economy preset.",
@@ -223,6 +217,13 @@ object AiErrorClassifier {
                 isTransient = false
             )
 
+            MODEL_UNAVAILABLE_INDICATORS.any { it in lower } -> ClassifiedAiError(
+                category = AiFailureCategory.MODEL_UNAVAILABLE,
+                userMessage = "Configured Gemini model is unavailable for this project right now. Try switching presets or verify model access.",
+                sanitizedDetail = safe,
+                isTransient = false
+            )
+
             NETWORK_INDICATORS.any { it in lower } -> ClassifiedAiError(
                 category = AiFailureCategory.NETWORK,
                 userMessage = "Network error while contacting Gemini. Local results were kept — check connection and retry.",
@@ -232,7 +233,7 @@ object AiErrorClassifier {
 
             throwable is ServerException && TRANSIENT_SERVER_INDICATORS.any { it in lower } -> ClassifiedAiError(
                 category = AiFailureCategory.NETWORK,
-                userMessage = "Gemini service is temporarily busy (503/504). Tap Retry AI Inspection in a moment.",
+                userMessage = "Gemini service is temporarily busy (500/502/503/504). Tap Retry AI Inspection in a moment.",
                 sanitizedDetail = safe,
                 isTransient = true
             )

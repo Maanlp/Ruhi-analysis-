@@ -138,15 +138,16 @@ private class ColorGradeShaderProgram(
               c = clamp(c, 0.0, 1.0);
 
               float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
-              float shadowMask = pow(1.0 - luma, 2.0);
-              float highlightMask = pow(luma, 2.0);
+              float invLuma = 1.0 - luma;
+              float shadowMask = invLuma * invLuma;
+              float highlightMask = luma * luma;
               float toneShift = uShadows * 0.24 * shadowMask + uHighlights * 0.24 * highlightMask;
               c = clamp(c + vec3(toneShift), 0.0, 1.0);
 
               c = clamp((c - 0.5) * uContrast + 0.5, 0.0, 1.0);
 
               float invGamma = 1.0 / max(uGamma, 0.4);
-              c = pow(max(c, vec3(0.0)), vec3(invGamma));
+              c = pow(max(c, vec3(0.0001)), vec3(invGamma));
 
               float postLuma = dot(c, vec3(0.2126, 0.7152, 0.0722));
               float maxC = max(c.r, max(c.g, c.b));

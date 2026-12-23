@@ -396,7 +396,12 @@ class VideoInspectionEngine(private val context: Context) {
                                 sawInputEOS = true
                             } else {
                                 val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, extractor.sampleFlags)
+                                val codecFlags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                } else {
+                                    0
+                                }
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, codecFlags)
                                 extractor.advance()
                             }
                             madeProgress = true

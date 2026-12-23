@@ -59,6 +59,18 @@ class WeightedScoringEngineTest {
     }
 
     @Test
+    fun `calculateWeightedScore ignores non-finite scores and weights`() {
+        val scores = listOf(
+            CategoryScore("photorealism", "Photorealism", 9.0, 50.0, true, "High", "Clean"),
+            CategoryScore("motion", "Motion", Double.NaN, 25.0, true, "Low", "Corrupted"),
+            CategoryScore("technical", "Technical", 8.0, 25.0, true, "High", "Good")
+        )
+        val result = WeightedScoringEngine.calculateWeightedScore(scores, mapOf("technical" to Double.POSITIVE_INFINITY))
+        assertTrue("Result must be finite, got $result", result.isFinite())
+        assertEquals(9.0, result, 0.001)
+    }
+
+    @Test
     fun `calculateWeightedScore normalizes proportionally when categories are NA`() {
         val scores = listOf(
             CategoryScore("photorealism", "Photorealism", 8.0, 20.0, true, "High", "Clean"),

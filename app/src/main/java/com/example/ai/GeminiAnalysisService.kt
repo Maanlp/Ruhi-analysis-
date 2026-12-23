@@ -393,7 +393,12 @@ class GeminiAnalysisService {
         temporalSummary: LocalTemporalSummary?,
         defectMarkers: List<FrameDefectMarker>
     ): AnalysisReport {
-        val obj = JSONObject(rawJson)
+        val cleanedJson = rawJson.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val obj = JSONObject(cleanedJson)
         val dur = metadata.durationMs.coerceAtLeast(1L)
 
         // Parse & validate category scores (silent videos never penalized on audio)
@@ -406,7 +411,11 @@ class GeminiAnalysisService {
                 val cat = QualityCategory.entries.firstOrNull { it.key == key } ?: continue
                 val silentOverride = cat == QualityCategory.AUDIO && (!audioResult.hasAudio || audioResult.isIntentionallySilent)
                 val applicable = !silentOverride && item.optBoolean("applicable", true)
-                val rawScore = if (item.has("score") && !item.isNull("score")) item.optDouble("score").coerceIn(0.0, 10.0) else null
+                val rawScore = if (item.has("score") && !item.isNull("score")) {
+                    item.optDouble("score").takeIf { it.isFinite() }?.coerceIn(0.0, 10.0)
+                } else {
+                    null
+                }
                 rawScoresMap[key] = CategoryScore(
                     key = cat.key,
                     label = cat.label,

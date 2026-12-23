@@ -103,10 +103,14 @@ class VideoEnhancementEngine(
             if (profile.thermalThrottled) {
                 thermalWarnings.add("Device thermal state '${profile.thermalStatus}' detected before enhancement.")
             }
+            val effectiveExportSettings = editPlan.exportSettings.copy(
+                resolution = config.targetResolution,
+                rotationDegrees = if (editPlan.exportSettings.rotationDegrees != 0) editPlan.exportSettings.rotationDegrees else editPlan.rotationDegrees
+            )
             val (estOutW, estOutH) = ColorAndAudioMath.computeOutputDimensions(
-                sourceMeta?.width ?: 1080,
-                sourceMeta?.height ?: 1920,
-                editPlan.exportSettings.copy(resolution = config.targetResolution)
+                sourceMeta?.effectiveWidth ?: 1080,
+                sourceMeta?.effectiveHeight ?: 1920,
+                effectiveExportSettings
             )
             val estFps = if (config.enableFrameInterpolation) config.interpolationTargetFps else (sourceMeta?.averageFps?.toInt() ?: 30)
             val hasIntermediate = config.enableOnnxSuperRes ||
@@ -199,12 +203,12 @@ class VideoEnhancementEngine(
             val hasColor = !editPlan.colorGrade.isIdentity()
             if (hasColor) videoEffects.add(ColorGradeGlEffect(editPlan.colorGrade))
 
-            val srcW = sourceMeta?.width ?: 1080
-            val srcH = sourceMeta?.height ?: 1920
+            val srcW = sourceMeta?.effectiveWidth ?: 1080
+            val srcH = sourceMeta?.effectiveHeight ?: 1920
             val (outW, outH) = ColorAndAudioMath.computeOutputDimensions(
-                srcW, srcH, editPlan.exportSettings.copy(resolution = config.targetResolution)
+                srcW, srcH, effectiveExportSettings
             )
-            if (config.targetResolution.shortSidePx > 0 || editPlan.exportSettings.aspectRatio != com.example.domain.AspectRatioPreset.ORIGINAL) {
+            if (config.targetResolution.shortSidePx > 0 || effectiveExportSettings.aspectRatio != com.example.domain.AspectRatioPreset.ORIGINAL) {
                 videoEffects.add(Presentation.createForWidthAndHeight(outW, outH, Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP))
             }
 
@@ -265,23 +269,26 @@ class VideoEnhancementEngine(
 
             withContext(Dispatchers.Main) {
                 suspendCancellableCoroutine<Unit> { cont ->
+                    var poller: kotlinx.coroutines.Job? = null
                     val transformer = Transformer.Builder(context)
                         .setVideoMimeType(MimeTypes.VIDEO_H264)
                         .setAudioMimeType(MimeTypes.AUDIO_AAC)
                         .setEncoderFactory(encFactory)
                         .addListener(object : Transformer.Listener {
                             override fun onCompleted(composition: Composition, exportResult: M3ExportResult) {
+                                poller?.cancel()
                                 if (cont.isActive) cont.resume(Unit)
                             }
 
                             override fun onError(composition: Composition, exportResult: M3ExportResult, exportException: ExportException) {
+                                poller?.cancel()
                                 if (cont.isActive) cont.resumeWithException(IllegalStateException("Enhancement encode failed (${exportException.errorCodeName}): ${exportException.localizedMessage}", exportException))
                             }
                         })
                         .build()
 
                     val holder = ProgressHolder()
-                    val poller = CoroutineScope(Dispatchers.Main).launch {
+                    poller = CoroutineScope(Dispatchers.Main).launch {
                         while (isActive && cont.isActive) {
                             val st = runCatching { transformer.getProgress(holder) }.getOrDefault(Transformer.PROGRESS_STATE_NOT_STARTED)
                             if (st == Transformer.PROGRESS_STATE_AVAILABLE) {
@@ -292,12 +299,12 @@ class VideoEnhancementEngine(
                         }
                     }
                     cont.invokeOnCancellation {
-                        poller.cancel()
+                        poller?.cancel()
                         runCatching { transformer.cancel() }
                     }
                     runCatching { transformer.start(composition, finalOutFile.absolutePath) }
                         .onFailure { err ->
-                            poller.cancel()
+                            poller?.cancel()
                             if (cont.isActive) cont.resumeWithException(err)
                         }
                 }
@@ -421,10 +428,13 @@ class VideoEnhancementEngine(
 
             fun drainEncoder(enc: MediaCodec, endOfStream: Boolean) {
                 if (endOfStream) enc.signalEndOfInputStream()
+                var eosRetries = 0
                 while (true) {
                     val o = enc.dequeueOutputBuffer(bufInfo, if (endOfStream) 10_000L else 0L)
                     if (o == MediaCodec.INFO_TRY_AGAIN_LATER) {
                         if (!endOfStream) break
+                        eosRetries++
+                        if (eosRetries >= 300) break
                     } else if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         if (!muxerStarted) {
                             trackIdx = muxer!!.addTrack(enc.outputFormat)
@@ -432,6 +442,7 @@ class VideoEnhancementEngine(
                             muxerStarted = true
                         }
                     } else if (o >= 0) {
+                        eosRetries = 0
                         val b = enc.getOutputBuffer(o)
                         if (b != null && bufInfo.size > 0 && muxerStarted) {
                             bufInfo.presentationTimeUs = muxedFrameCount * stepUs
@@ -446,48 +457,60 @@ class VideoEnhancementEngine(
                 }
             }
 
-            for (i in 0 until totalFrames) {
-                coroutineContext.ensureActive()
-                val tUs = (i * stepUs).coerceAtMost(durationMs * 1000L)
-                val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                    retriever.getScaledFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST, 640, 640)
-                } else {
-                    retriever.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST)
-                } ?: continue
+            modelRegistry.withValidatedSuperResSession(useNnapi = useNnapi) { env, session ->
+                for (i in 0 until totalFrames) {
+                    coroutineContext.ensureActive()
+                    val tUs = (i * stepUs).coerceAtMost(durationMs * 1000L)
+                    val frame = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                        retriever.getScaledFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST, 640, 640)
+                    } else {
+                        retriever.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                    } ?: continue
 
-                val srBmp: Bitmap = try {
-                    modelRegistry.runTiledSuperResolution(frame, tileSize = tileSize, useNnapi = useNnapi)
-                } finally {
-                    if (!frame.isRecycled) frame.recycle()
-                }
-
-                if (encoder == null) {
-                    val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, srBmp.width, srBmp.height).apply {
-                        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                        setInteger(MediaFormat.KEY_BIT_RATE, (srBmp.width * srBmp.height * sourceFps.toInt() / 10).coerceIn(4_000_000, 35_000_000))
-                        setInteger(MediaFormat.KEY_FRAME_RATE, sourceFps.roundToInt().coerceIn(15, 60))
-                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    val srBmp: Bitmap = try {
+                        modelRegistry.runTiledSuperResolutionWithSession(
+                            env = env,
+                            session = session,
+                            src = frame,
+                            tileSize = tileSize
+                        )
+                    } finally {
+                        if (!frame.isRecycled) frame.recycle()
                     }
-                    encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                        configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                        inputSurface = createInputSurface()
-                        start()
+
+                    try {
+                        if (encoder == null) {
+                            val encW = (srBmp.width and 1.inv()).coerceAtLeast(16)
+                            val encH = (srBmp.height and 1.inv()).coerceAtLeast(16)
+                            val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
+                                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                                setInteger(MediaFormat.KEY_BIT_RATE, (encW * encH * sourceFps.toInt() / 10).coerceIn(4_000_000, 35_000_000))
+                                setInteger(MediaFormat.KEY_FRAME_RATE, sourceFps.roundToInt().coerceIn(15, 60))
+                                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                            }
+                            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
+                                configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                                inputSurface = createInputSurface()
+                                start()
+                            }
+                            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                        }
+
+                        val enc = encoder!!
+                        val surf = inputSurface!!
+                        val canvas = surf.lockHardwareCanvas()
+                        try {
+                            canvas.drawBitmap(srBmp, 0f, 0f, null)
+                        } finally {
+                            surf.unlockCanvasAndPost(canvas)
+                        }
+
+                        drainEncoder(enc, endOfStream = false)
+                    } finally {
+                        if (!srBmp.isRecycled) srBmp.recycle()
                     }
-                    muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                    onProgress("ONNX Super-Res frame ${i + 1}/$totalFrames...", (i + 1f) / totalFrames)
                 }
-
-                val enc = encoder
-                val surf = inputSurface!!
-                val canvas = surf.lockHardwareCanvas()
-                try {
-                    canvas.drawBitmap(srBmp, 0f, 0f, null)
-                } finally {
-                    surf.unlockCanvasAndPost(canvas)
-                    if (!srBmp.isRecycled) srBmp.recycle()
-                }
-
-                drainEncoder(enc, endOfStream = false)
-                onProgress("ONNX Super-Res frame ${i + 1}/$totalFrames...", (i + 1f) / totalFrames)
             }
             encoder?.let { drainEncoder(it, endOfStream = true) }
             if (muxerStarted) {

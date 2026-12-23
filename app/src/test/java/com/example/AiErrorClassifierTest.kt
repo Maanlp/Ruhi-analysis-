@@ -60,6 +60,18 @@ class AiErrorClassifierTest {
         val ioErr = AiErrorClassifier.classify(IOException("Connection reset by peer"))
         assertEquals(AiFailureCategory.NETWORK, ioErr.category)
         assertTrue(ioErr.isTransient)
+
+        val quotaWithModelPath = AiErrorClassifier.classify(
+            RuntimeException("POST https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent failed: HTTP 429 quota exceeded")
+        )
+        assertEquals(AiFailureCategory.QUOTA, quotaWithModelPath.category)
+        assertTrue(quotaWithModelPath.isTransient)
+
+        val permWithModelPath = AiErrorClassifier.classify(
+            RuntimeException("POST https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent failed: HTTP 403 permission_denied")
+        )
+        assertEquals(AiFailureCategory.PERMISSIONS, permWithModelPath.category)
+        assertFalse(permWithModelPath.isTransient)
     }
 
     @Test
