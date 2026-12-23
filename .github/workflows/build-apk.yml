@@ -83,6 +83,13 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/gcs-mirror.init.gradle" <<'EOF'
           gradle.settingsEvaluated { settings ->
+              def pmGcs = settings.pluginManagement.repositories.maven {
+                  name = 'GoogleMavenCentralMirrorPlugins'
+                  url = 'https://maven-central.storage-download.googleapis.com/maven2/'
+              }
+              settings.pluginManagement.repositories.remove(pmGcs)
+              settings.pluginManagement.repositories.add(0, pmGcs)
+
               def gcs = settings.dependencyResolutionManagement.repositories.maven {
                   name = 'GoogleMavenCentralMirror'
                   url = 'https://maven-central.storage-download.googleapis.com/maven2/'
