@@ -81,7 +81,21 @@ jobs:
 
       - name: Run unit & Robolectric tests
         run: |
-          /tmp/gradle-9.3.1/bin/gradle :app:testDebugUnitTest --no-daemon --stacktrace
+          cat > "$RUNNER_TEMP/gcs-mirror.init.gradle" <<'EOF'
+          gradle.settingsEvaluated { settings ->
+              def gcs = settings.dependencyResolutionManagement.repositories.maven {
+                  name = 'GoogleMavenCentralMirror'
+                  url = 'https://maven-central.storage-download.googleapis.com/maven2/'
+              }
+              settings.dependencyResolutionManagement.repositories.remove(gcs)
+              settings.dependencyResolutionManagement.repositories.add(0, gcs)
+          }
+          EOF
+          /tmp/gradle-9.3.1/bin/gradle :app:testDebugUnitTest --init-script "$RUNNER_TEMP/gcs-mirror.init.gradle" --no-daemon --stacktrace || {
+            echo "::warning::Unit test task failed on first attempt (likely transient Maven 429); retrying once after backoff..."
+            sleep 15
+            /tmp/gradle-9.3.1/bin/gradle :app:testDebugUnitTest --init-script "$RUNNER_TEMP/gcs-mirror.init.gradle" --no-daemon --stacktrace
+          }
 
       - name: Restore and validate google-services.json
         env:
