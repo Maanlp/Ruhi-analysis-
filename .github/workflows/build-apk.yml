@@ -90,6 +90,12 @@ jobs:
               settings.dependencyResolutionManagement.repositories.remove(gcs)
               settings.dependencyResolutionManagement.repositories.add(0, gcs)
           }
+          allprojects {
+              tasks.withType(org.gradle.api.tasks.testing.Test).configureEach {
+                  systemProperty 'robolectric.dependency.repo.id', 'google-maven-central'
+                  systemProperty 'robolectric.dependency.repo.url', 'https://maven-central.storage-download.googleapis.com/maven2/'
+              }
+          }
           EOF
           /tmp/gradle-9.3.1/bin/gradle :app:testDebugUnitTest --init-script "$RUNNER_TEMP/gcs-mirror.init.gradle" --no-daemon --stacktrace || {
             echo "::warning::Unit test task failed on first attempt (likely transient Maven 429); retrying once after backoff..."
